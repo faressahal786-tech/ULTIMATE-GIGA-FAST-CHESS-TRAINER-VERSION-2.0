@@ -1,0 +1,23 @@
+{
+  "batch_size": 16,
+  "dashboard_host": "127.0.0.1",
+  "dashboard_port": 8000,
+  "data_dir": "data",
+  "device": "cpu",
+  "epochs_per_gen": 1,
+  "eval_depth": 4,
+  "eval_games": 4,
+  "games_per_gen": 4,
+  "hash_mb": 32,
+  "learning_rate": 0.001,
+  "log_dir": "logs",
+  "max_plies": 300,
+  "model_dir": "models",
+  "nodes_per_move": 0,
+  "search_depth": 4,
+  "search_threads": 1,
+  "seed": 0,
+  "selfplay_workers": 10,
+  "use_gpu": false,
+  "weight_decay": 0.0
+}

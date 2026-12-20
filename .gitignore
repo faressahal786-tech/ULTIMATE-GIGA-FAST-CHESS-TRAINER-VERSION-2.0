@@ -1,0 +1,12 @@
+target/
+__pycache__/
+*.pyc
+*.pyo
+runs/
+data/
+*.pt
+*.psw
+*.bin
+.vs/
+.idea/
+*.log

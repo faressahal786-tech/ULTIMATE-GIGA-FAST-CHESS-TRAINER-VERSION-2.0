@@ -1,0 +1,101 @@
+//! Pawnstorm engine binary: UCI front end, perft, bench and self-play.
+
+use pawnstorm_engine::{arena, bench, board::perft, selfplay, uci, Position};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("uci") => {
+            uci::uci_loop();
+            Ok(())
+        }
+        Some("perft") => {
+            let depth = args
+                .get(1)
+                .and_then(|d| d.parse::<u32>().ok())
+                .unwrap_or(4);
+            let fen = if args.len() > 2 {
+                args[2..].join(" ")
+            } else {
+                pawnstorm_engine::board::STARTPOS_FEN.to_string()
+            };
+            let mut pos = Position::from_fen(&fen).expect("valid fen");
+            let start = std::time::Instant::now();
+            let nodes = perft(&mut pos, depth);
+            let secs = start.elapsed().as_secs_f64();
+            println!(
+                "perft({depth}) = {nodes} nodes in {secs:.3}s = {:.0} knps",
+                nodes as f64 / secs.max(1e-9) / 1000.0
+            );
+            Ok(())
+        }
+        Some("bench") => {
+            match args.get(1).map(String::as_str) {
+                Some("search") => {
+                    bench::run_search_bench();
+                }
+                _ => {
+                    bench::run_perft_suite();
+                }
+            }
+            Ok(())
+        }
+        Some("selfplay") => match selfplay::config_from_args(&args[1..]) {
+            Ok(cfg) => selfplay::run(&cfg).map(|stats| {
+                println!("{stats:?}");
+            }),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        },
+        Some("arena") => match arena::config_from_args(&args[1..]) {
+            Ok(cfg) => arena::run(&cfg).map(|_| ()),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        },
+        Some("evalnnue") => match args.get(1) {
+            Some(path) => evalnnue(path),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "usage: pawnstorm evalnnue <weights.psw>  (FENs on stdin)",
+            )),
+        },
+        _ => {
+            eprintln!(
+                "Pawnstorm engine\n\n\
+                 usage:\n  \
+                 pawnstorm uci              UCI front end\n  \
+                 pawnstorm perft [depth] [fen]   movegen perft\n  \
+                 pawnstorm bench [search]        benchmark suite\n  \
+                 pawnstorm selfplay [options]    generate self-play training data\n  \
+                 pawnstorm arena [options]       head-to-head match between two evaluators"
+            );
+            Ok(())
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// Prints the NNUE integer evaluation of every FEN read from stdin.
+fn evalnnue(path: &str) -> std::io::Result<()> {
+    use std::io::BufRead;
+    let eval = pawnstorm_engine::eval::NnueEvaluator::from_file(path)?;
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let fen = line.trim();
+        if fen.is_empty() {
+            continue;
+        }
+        let pos = Position::from_fen(fen)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        println!("{}", pawnstorm_engine::eval::Evaluator::evaluate(&eval, &pos));
+    }
+    Ok(())
+}

@@ -1,0 +1,7 @@
+# Equivalent of the classic C++ flags (-O3 -march=native -flto).
+# We build with the GNU toolchain because no MSVC linker is installed here.
+[build]
+rustflags = ["-C", "target-cpu=native"]
+
+[target.x86_64-pc-windows-gnu]
+linker = "C:\\Users\\hello\\OneDrive\\Documents\\Default Project\\pawnstorm\\tools\\gcc-link.cmd"

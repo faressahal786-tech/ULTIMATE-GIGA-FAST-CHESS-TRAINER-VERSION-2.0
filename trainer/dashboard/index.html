@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Pawnstorm · Training Dashboard</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" focusable="false">
+          <circle cx="12" cy="6.4" r="3.1"></circle>
+          <path d="M9.3 10.4h5.4l1.5 5.4H7.8z"></path>
+          <rect x="6.4" y="17.2" width="11.2" height="2.6" rx="1.3"></rect>
+        </svg>
+      </span>
+      <div>
+        <h1>Pawnstorm</h1>
+        <p class="subtitle">Self-play training dashboard</p>
+      </div>
+    </div>
+
+    <div class="topbar-status">
+      <span id="demo-badge" class="badge badge-demo hidden">Demo</span>
+      <span id="conn-badge" class="badge badge-conn is-connecting">connecting…</span>
+      <span id="status-pill" class="pill pill-idle">unknown</span>
+    </div>
+
+    <div class="controls" role="group" aria-label="Training controls">
+      <button type="button" id="btn-pause" class="btn" data-action="pause">Pause</button>
+      <button type="button" id="btn-resume" class="btn" data-action="resume">Resume</button>
+      <button type="button" id="btn-save" class="btn" data-action="save">Save</button>
+      <button type="button" id="btn-stop" class="btn btn-danger" data-action="stop">Stop</button>
+    </div>
+  </header>
+
+  <p id="control-feedback" class="control-feedback" role="status" aria-live="polite"></p>
+
+  <main>
+    <section class="cards" aria-label="Key metrics">
+      <article class="card">
+        <div class="card-label">Iteration</div>
+        <div class="card-value" id="card-iteration">–</div>
+        <div class="card-sub" id="card-iteration-sub">generation –</div>
+      </article>
+      <article class="card">
+        <div class="card-label">Self-play games</div>
+        <div class="card-value" id="card-games">–</div>
+        <div class="card-sub">total played</div>
+      </article>
+      <article class="card">
+        <div class="card-label">Games / sec</div>
+        <div class="card-value" id="card-gps">–</div>
+        <div class="card-sub">self-play throughput</div>
+      </article>
+      <article class="card">
+        <div class="card-label">Positions / sec</div>
+        <div class="card-value" id="card-pps">–</div>
+        <div class="card-sub">search throughput</div>
+      </article>
+      <article class="card">
+        <div class="card-label">Samples / sec</div>
+        <div class="card-value" id="card-sps">–</div>
+        <div class="card-sub">training throughput</div>
+      </article>
+      <article class="card">
+        <div class="card-label">Win rate</div>
+        <div class="card-value" id="card-winrate">–</div>
+        <div class="card-sub">vs. previous model</div>
+      </article>
+      <article class="card">
+        <div class="card-label">Elo estimate</div>
+        <div class="card-value" id="card-elo">–</div>
+        <div class="card-sub">current model</div>
+      </article>
+      <article class="card">
+        <div class="card-label">Best Elo</div>
+        <div class="card-value" id="card-best-elo">–</div>
+        <div class="card-sub">best generation</div>
+      </article>
+    </section>
+
+    <section class="panels">
+      <article class="panel panel-chart">
+        <h2>Strength progression <span id="chart-meta" class="panel-meta">no history</span></h2>
+        <div class="chart-wrap">
+          <canvas id="strength-chart" role="img" aria-label="Elo estimate and best Elo over time"></canvas>
+        </div>
+        <div class="legend">
+          <span><i class="legend-swatch swatch-elo"></i>Elo estimate</span>
+          <span><i class="legend-swatch swatch-best"></i>Best Elo</span>
+        </div>
+      </article>
+
+      <article class="panel panel-model">
+        <h2>Model comparison</h2>
+        <div class="model-grid">
+          <div class="model-card">
+            <span class="model-tag">Current</span>
+            <span class="model-name" id="model-current-name">–</span>
+            <span class="model-elo" id="model-current-elo">–</span>
+            <span class="model-detail" id="model-current-detail">–</span>
+          </div>
+          <div class="model-vs">vs</div>
+          <div class="model-card is-best">
+            <span class="model-tag">Best</span>
+            <span class="model-name" id="model-best-name">–</span>
+            <span class="model-elo" id="model-best-elo">–</span>
+            <span class="model-detail" id="model-best-detail">–</span>
+          </div>
+        </div>
+        <div class="delta-row">
+          <span>Δ Elo <strong class="delta" id="model-delta">–</strong></span>
+          <span>Eval <strong id="model-eval">–</strong></span>
+        </div>
+      </article>
+
+      <article class="panel panel-losses">
+        <h2>Training loss</h2>
+        <div class="metric-row">
+          <div>
+            <div class="metric-name">Total</div>
+            <div class="metric-hint">combined objective</div>
+          </div>
+          <div class="metric-val" id="loss-total">–</div>
+        </div>
+        <div class="metric-row">
+          <div>
+            <div class="metric-name">Value</div>
+            <div class="metric-hint">value head</div>
+          </div>
+          <div class="metric-val" id="loss-value">–</div>
+        </div>
+        <div class="metric-row">
+          <div>
+            <div class="metric-name">Policy</div>
+            <div class="metric-hint">policy head</div>
+          </div>
+          <div class="metric-val" id="loss-policy">–</div>
+        </div>
+      </article>
+
+      <article class="panel panel-hardware">
+        <h2>Hardware</h2>
+        <div class="hw-row">
+          <div class="hw-head"><span>CPU</span><span class="hw-val" id="hw-cpu">–</span></div>
+          <div class="meter"><div class="meter-fill" id="meter-cpu"></div></div>
+        </div>
+        <div class="hw-row">
+          <div class="hw-head"><span>GPU</span><span class="hw-val" id="hw-gpu">–</span></div>
+          <div class="meter"><div class="meter-fill meter-gpu" id="meter-gpu"></div></div>
+        </div>
+        <div class="hw-pairs">
+          <div class="hw-pair"><span>RAM</span><strong id="hw-ram">–</strong></div>
+          <div class="hw-pair"><span>VRAM</span><strong id="hw-vram">–</strong></div>
+        </div>
+        <div class="chips">
+          <span class="chip">device <strong id="hw-device">–</strong></span>
+          <span class="chip">workers <strong id="hw-workers">–</strong></span>
+          <span class="chip">hash <strong id="hw-hash">–</strong></span>
+        </div>
+      </article>
+
+      <article class="panel panel-run">
+        <h2>Run</h2>
+        <dl class="kv">
+          <div><dt>Status</dt><dd id="run-status">–</dd></div>
+          <div><dt>Started</dt><dd id="run-started">–</dd></div>
+          <div><dt>Uptime</dt><dd id="run-uptime">–</dd></div>
+          <div><dt>Updated</dt><dd id="run-updated">–</dd></div>
+          <div><dt>Iteration</dt><dd id="run-iter">–</dd></div>
+          <div><dt>Best gen</dt><dd id="run-best-gen">–</dd></div>
+        </dl>
+      </article>
+    </section>
+  </main>
+
+  <footer>
+    <span>Pawnstorm trainer dashboard · stdlib server · offline UI</span>
+    <span id="footer-updated">waiting for data…</span>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

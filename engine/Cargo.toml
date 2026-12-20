@@ -1,0 +1,16 @@
+[package]
+name = "pawnstorm-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Pawnstorm: an original chess engine with its own NNUE and self-play trainer"
+
+# Zero external dependencies on purpose: fully original, fully offline-buildable.
+[dependencies]
+
+[lib]
+name = "pawnstorm_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pawnstorm"
+path = "src/main.rs"
