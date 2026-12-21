@@ -1,0 +1,13 @@
+[package]
+name = "pawnstorm-ui"
+version = "0.1.0"
+edition = "2021"
+description = "Pawnstorm native chess UI (egui/eframe)"
+
+[[bin]]
+name = "pawnstorm-ui"
+path = "src/main.rs"
+
+[dependencies]
+pawnstorm-engine = { path = "../engine" }
+eframe = "0.38"

@@ -27,6 +27,10 @@ The engine uses no pretrained chess weights.
   one searcher/evaluator per worker, opening lines, random opening plies,
   resign/50-move/threefold/insufficient-material adjudication, and 64-byte
   training records (`docs/DATA_FORMAT.md`).
+- **Native desktop UI** (`ui/`, egui/eframe): a real window with a clickable
+  chessboard (select a piece, legal targets highlighted), engine info
+  (depth/score/PV), move list, undo/hint/flip, depth slider and NNUE weight
+  loading. Launch with `run-ui.cmd` or `cargo run -p pawnstorm-ui --release`.
 - **Trainer** (`trainer/`): PyTorch model mirroring the NNUE, replay buffer,
   CPU-first mixed-precision-capable training loop, quantization + export,
   match-based evaluation and Elo gating, orchestration loop.
@@ -44,6 +48,7 @@ pawnstorm/
 │   ├── src/data.rs          PSR1 training record format
 │   ├── src/selfplay.rs      multithreaded self-play generation
 │   └── src/uci.rs           UCI protocol
+├── ui/                      Native desktop UI (egui): board, engine session, game state
 ├── trainer/                 Python trainer
 │   ├── pawnstorm_trainer/   config, hardware, data, model, train, export,
 │   │                        evaluate, gating, orchestrator, dashboard server
@@ -68,6 +73,10 @@ cargo build --release
 # Play in the terminal (board UI: e2e4 / Nf3 / O-O, undo, hint, eval, ...)
 cargo run --release -- play
 cargo run --release -- play --depth 10 --weights weights.psw   # stronger / NNUE
+
+# Native desktop UI (windowed chessboard)
+cargo run -p pawnstorm-ui --release
+# or double-click run-ui.cmd
 
 # Correctness + speed
 cargo test

@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["engine"]
+members = ["engine", "ui"]
+# `cargo build` keeps building just the engine; the GUI is built with
+# `cargo build -p pawnstorm-ui` (or run-ui.cmd).
+default-members = ["engine"]
 
 [profile.release]
 opt-level = 3
