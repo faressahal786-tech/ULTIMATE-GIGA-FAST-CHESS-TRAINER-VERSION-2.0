@@ -1,13 +1,7 @@
-//! Tests for the game state layer.
-//!
-//! The UI crate is a binary crate, so the module under test is included
-//! directly through its path instead of through a library target.
+//! Tests for the game state layer of the native UI.
 
-#[path = "../src/game.rs"]
-mod game;
-
-use game::{Game, GameStatus, PlayerSide};
 use pawnstorm_engine::board::{Move, Position};
+use pawnstorm_engine::gui::game::{Game, GameStatus, PlayerSide};
 
 // Square indices: a1 = 0, b1 = 1, ..., h8 = 63.
 const E2: u8 = 12;

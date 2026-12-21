@@ -4,8 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Pawnstorm: an original chess engine with its own NNUE and self-play trainer"
 
-# Zero external dependencies on purpose: fully original, fully offline-buildable.
 [dependencies]
+# The engine core is dependency-free; the native GUI front end lives in the
+# same binary and uses egui/eframe.
+eframe = "0.38"
 
 [lib]
 name = "pawnstorm_engine"

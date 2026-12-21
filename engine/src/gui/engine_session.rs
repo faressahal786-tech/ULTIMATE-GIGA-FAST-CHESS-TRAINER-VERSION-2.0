@@ -6,9 +6,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use pawnstorm_engine::board::{Move, Position};
-use pawnstorm_engine::eval::{ClassicalEval, Evaluator, NnueEvaluator};
-use pawnstorm_engine::search::{Limits, Searcher};
+use crate::board::{Move, Position};
+use crate::eval::{ClassicalEval, Evaluator, NnueEvaluator};
+use crate::search::{Limits, Searcher};
 
 pub enum EngineEvent {
     Info {
@@ -175,7 +175,7 @@ fn run_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pawnstorm_engine::board::{generate_legal, MoveList};
+    use crate::board::{generate_legal, MoveList};
     use std::thread;
     use std::time::{Duration, Instant};
 

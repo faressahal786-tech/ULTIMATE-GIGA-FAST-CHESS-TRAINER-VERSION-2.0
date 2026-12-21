@@ -2327,13 +2327,8 @@ checksum = "d4dcf6494b3c3efb17296ea83ed6b0040d857785b2806e66d61ef3f73f5e03ef"
 [[package]]
 name = "pawnstorm-engine"
 version = "0.1.0"
-
-[[package]]
-name = "pawnstorm-ui"
-version = "0.1.0"
 dependencies = [
  "eframe",
- "pawnstorm-engine",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 //! Game state on top of the engine's `Position`: player side, history,
 //! undo, flip and status detection.
 
-use pawnstorm_engine::board::{
+use crate::board::{
     generate_legal, Move, MoveList, Position, BISHOP, KNIGHT, PAWN, QUEEN, ROOK,
 };
 

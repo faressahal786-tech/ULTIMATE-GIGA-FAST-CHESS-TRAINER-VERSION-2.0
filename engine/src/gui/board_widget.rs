@@ -4,9 +4,9 @@
 //! board is not flipped, rank 8 is drawn at the top; when flipped, rank 1 is.
 
 use eframe::egui;
-use pawnstorm_engine::board::Position;
+use crate::board::Position;
 
-use crate::pieces::PieceSet;
+use crate::gui::pieces::PieceSet;
 
 /// Light square color (warm off-white).
 const LIGHT_SQUARE: egui::Color32 = egui::Color32::from_rgb(234, 219, 200);

@@ -1,12 +1,13 @@
 //! Pawnstorm engine binary: UCI front end, perft, bench and self-play.
 
-use pawnstorm_engine::{arena, bench, board::perft, play, selfplay, uci, Position};
+use pawnstorm_engine::{arena, bench, board::perft, gui, play, selfplay, uci, Position};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
-        // Double-clicked or run bare: start the terminal UI.
-        None => play::run(&play::PlayConfig::default()),
+        // Double-clicked or run bare: open the chess UI.
+        None => launch_ui(),
+        Some("ui") | Some("gui") => launch_ui(),
         Some("uci") => {
             uci::uci_loop();
             Ok(())
@@ -117,7 +118,8 @@ fn print_usage() {
     eprintln!(
         "Pawnstorm engine\n\n\
          usage:\n  \
-         pawnstorm                  terminal chess UI (same as 'pawnstorm play')\n  \
+         pawnstorm                  native chess UI (same as 'pawnstorm ui')\n  \
+         pawnstorm ui               native chess UI\n  \
          pawnstorm play [--depth N] [--time MS] [--weights F] [--black]   terminal chess UI\n  \
          pawnstorm uci              UCI front end\n  \
          pawnstorm perft [depth] [fen]   movegen perft\n  \
@@ -125,6 +127,11 @@ fn print_usage() {
          pawnstorm selfplay [options]    generate self-play training data\n  \
          pawnstorm arena [options]       head-to-head match between two evaluators"
     );
+}
+
+/// Opens the native UI, converting eframe's error into the CLI's io error.
+fn launch_ui() -> std::io::Result<()> {
+    gui::run().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
 }
 
 /// Prints the NNUE integer evaluation of every FEN read from stdin.

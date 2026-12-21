@@ -7,9 +7,9 @@ use egui::{
     TextStyle,
 };
 
-use pawnstorm_engine::board::{piece_color, Move};
+use crate::board::{piece_color, Move};
 
-use crate::{
+use crate::gui::{
     board_widget::{show_board, BoardResponse, BoardState},
     engine_session::{EngineEvent, EngineSession},
     game::{Game, GameStatus, PlayerSide},

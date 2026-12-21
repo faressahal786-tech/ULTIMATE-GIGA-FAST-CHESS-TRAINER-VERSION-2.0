@@ -27,10 +27,11 @@ The engine uses no pretrained chess weights.
   one searcher/evaluator per worker, opening lines, random opening plies,
   resign/50-move/threefold/insufficient-material adjudication, and 64-byte
   training records (`docs/DATA_FORMAT.md`).
-- **Native desktop UI** (`ui/`, egui/eframe): a real window with a clickable
-  chessboard (select a piece, legal targets highlighted), engine info
-  (depth/score/PV), move list, undo/hint/flip, depth slider and NNUE weight
-  loading. Launch with `run-ui.cmd` or `cargo run -p pawnstorm-ui --release`.
+- **Native desktop UI** (egui/eframe, in the same `pawnstorm.exe`): a real
+  window with a clickable chessboard (select a piece, legal targets
+  highlighted), engine info (depth/score/PV), move list, undo/hint/flip,
+  depth slider and NNUE weight loading. Run the exe with no arguments (or
+  `pawnstorm ui`) to open it; `run.cmd` does this on double-click.
 - **Trainer** (`trainer/`): PyTorch model mirroring the NNUE, replay buffer,
   CPU-first mixed-precision-capable training loop, quantization + export,
   match-based evaluation and Elo gating, orchestration loop.
@@ -45,10 +46,10 @@ pawnstorm/
 │   ├── src/board/           board representation, magics, legal movegen, FEN
 │   ├── src/search/          alpha-beta search, TT, ordering, time management
 │   ├── src/eval/            evaluator trait, classical eval, NNUE inference
+│   ├── src/gui/             native desktop UI (egui): board, engine session, game state
 │   ├── src/data.rs          PSR1 training record format
 │   ├── src/selfplay.rs      multithreaded self-play generation
 │   └── src/uci.rs           UCI protocol
-├── ui/                      Native desktop UI (egui): board, engine session, game state
 ├── trainer/                 Python trainer
 │   ├── pawnstorm_trainer/   config, hardware, data, model, train, export,
 │   │                        evaluate, gating, orchestrator, dashboard server
@@ -74,9 +75,9 @@ cargo build --release
 cargo run --release -- play
 cargo run --release -- play --depth 10 --weights weights.psw   # stronger / NNUE
 
-# Native desktop UI (windowed chessboard)
-cargo run -p pawnstorm-ui --release
-# or double-click run-ui.cmd
+# Native desktop UI (windowed chessboard) - same exe, no arguments:
+cargo run --release
+# or double-click run.cmd
 
 # Correctness + speed
 cargo test
