@@ -12,6 +12,7 @@ pub mod eval;
 pub mod gui;
 pub mod play;
 pub mod rng;
+pub mod san;
 pub mod search;
 pub mod selfplay;
 pub mod uci;

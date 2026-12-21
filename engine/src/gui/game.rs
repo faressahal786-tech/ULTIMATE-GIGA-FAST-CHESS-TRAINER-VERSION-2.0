@@ -2,8 +2,10 @@
 //! undo, flip and status detection.
 
 use crate::board::{
-    generate_legal, Move, MoveList, Position, BISHOP, KNIGHT, PAWN, QUEEN, ROOK,
+    file_of, generate_legal, piece_color, piece_type, Move, MoveList, Position, BISHOP, KNIGHT,
+    PAWN, QUEEN, ROOK,
 };
+use crate::san;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlayerSide {
@@ -179,6 +181,117 @@ impl Game {
 
     pub fn history(&self) -> &[(Position, Move)] {
         &self.history
+    }
+
+    /// All legal moves from `from` to `to` (a promotion has up to four).
+    pub fn moves_from_to(&self, from: u8, to: u8) -> Vec<Move> {
+        self.legal_moves()
+            .into_iter()
+            .filter(|mv| mv.from() == from && mv.to() == to)
+            .collect()
+    }
+
+    /// The game's moves in SAN, e.g. `["e4", "e5", "Nf3"]`.
+    pub fn history_san(&self) -> Vec<String> {
+        // The history stores the position before each move, so no replay is
+        // needed.
+        self.history
+            .iter()
+            .map(|(pos, mv)| san::move_to_san(pos, *mv))
+            .collect()
+    }
+
+    /// PGN export of the whole game.
+    pub fn to_pgn(&self) -> String {
+        let start = self
+            .history
+            .first()
+            .map(|(pos, _)| *pos)
+            .unwrap_or(self.pos);
+        let moves: Vec<Move> = self.history.iter().map(|&(_, mv)| mv).collect();
+        let mut pgn = san::moves_to_pgn(&start, &moves);
+
+        // The full game status knows about draws the final position alone
+        // cannot show (threefold repetition, fifty-move rule), so rewrite
+        // both the header and the movetext terminator with its result.
+        let result = match self.status() {
+            GameStatus::Checkmate(0) => "1-0",
+            GameStatus::Checkmate(_) => "0-1",
+            GameStatus::Stalemate | GameStatus::Draw(_) => "1/2-1/2",
+            GameStatus::Ongoing => "*",
+        };
+        if let Some(head) = pgn.find("[Result \"") {
+            if let Some(end) = pgn[head..].find(']') {
+                pgn.replace_range(head..head + end + 1, &format!("[Result \"{result}\"]"));
+            }
+        }
+        let trimmed = pgn.trim_end().len();
+        if let Some(space) = pgn[..trimmed].rfind(char::is_whitespace) {
+            pgn.replace_range(space + 1..trimmed, result);
+        }
+        pgn
+    }
+
+    /// Pieces captured by white and by black, counted per piece type.
+    pub fn captured_pieces(&self) -> ([u32; 6], [u32; 6]) {
+        let mut by_white = [0u32; 6];
+        let mut by_black = [0u32; 6];
+        for &(pos, mv) in &self.history {
+            let mover = pos.piece_at(mv.from());
+            if mover == 0 {
+                continue;
+            }
+            let mover_color = piece_color(mover);
+            // En passant: the captured pawn is not on the destination square.
+            let capture_sq = if piece_type(mover) == PAWN
+                && mv.to() == pos.ep
+                && file_of(mv.from()) != file_of(mv.to())
+            {
+                if mover_color == 0 {
+                    mv.to() - 8
+                } else {
+                    mv.to() + 8
+                }
+            } else {
+                mv.to()
+            };
+            let captured = pos.piece_at(capture_sq);
+            if captured == 0 {
+                continue;
+            }
+            let index = piece_type(captured) - 1;
+            if mover_color == 0 {
+                by_white[index] += 1;
+            } else {
+                by_black[index] += 1;
+            }
+        }
+        (by_white, by_black)
+    }
+
+    /// Material balance in centipawns from the player's perspective.
+    pub fn material_balance(&self) -> i32 {
+        let mut score = 0i32;
+        for sq in 0..64u8 {
+            let pc = self.pos.piece_at(sq);
+            if pc == 0 {
+                continue;
+            }
+            let value = match piece_type(pc) {
+                PAWN => 100,
+                KNIGHT => 320,
+                BISHOP => 330,
+                ROOK => 500,
+                QUEEN => 900,
+                _ => 0, // king
+            };
+            score += if piece_color(pc) == 0 { value } else { -value };
+        }
+        if self.player_white {
+            score
+        } else {
+            -score
+        }
     }
 
     fn apply(&mut self, mv: Move) {

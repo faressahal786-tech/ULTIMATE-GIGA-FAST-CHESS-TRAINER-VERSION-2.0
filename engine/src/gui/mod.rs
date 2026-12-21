@@ -8,6 +8,7 @@ pub mod board_widget;
 pub mod engine_session;
 pub mod game;
 pub mod pieces;
+pub mod settings;
 
 pub use app::ChessApp;
 

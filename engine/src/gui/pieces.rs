@@ -81,6 +81,29 @@ impl PieceSet {
         size: f32,
         piece: u8,
     ) {
+        self.draw_piece_with_alpha(painter, center, size, piece, 255);
+    }
+
+    /// Draws a piece semi-transparently; used for the piece that follows the
+    /// pointer while it is being dragged.
+    pub fn draw_piece_ghost(
+        &self,
+        painter: &egui::Painter,
+        center: egui::Pos2,
+        size: f32,
+        piece: u8,
+    ) {
+        self.draw_piece_with_alpha(painter, center, size, piece, 165);
+    }
+
+    fn draw_piece_with_alpha(
+        &self,
+        painter: &egui::Painter,
+        center: egui::Pos2,
+        size: f32,
+        piece: u8,
+        alpha: u8,
+    ) {
         if (piece & 7) == 0 || size <= 0.0 {
             return;
         }
@@ -92,14 +115,20 @@ impl PieceSet {
         );
         let white = (piece & 8) == 0;
 
-        // Soft drop shadow keeps the glyph readable on both square colors.
-        painter.text(
-            center + egui::vec2(size * 0.015, size * 0.03),
-            egui::Align2::CENTER_CENTER,
-            glyph,
-            font.clone(),
-            egui::Color32::from_black_alpha(70),
-        );
+        // Soft drop shadow keeps the glyph readable on both square colors;
+        // two offset stamps fake a slight blur.
+        for (offset, base_alpha) in [
+            (egui::vec2(size * 0.015, size * 0.03), 70u8),
+            (egui::vec2(size * 0.03, size * 0.05), 32u8),
+        ] {
+            painter.text(
+                center + offset,
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                font.clone(),
+                egui::Color32::from_black_alpha(fade_alpha(base_alpha, alpha)),
+            );
+        }
 
         // White pieces are near-white with a dark outline, black pieces
         // near-black with a light outline, so both stay visible everywhere.
@@ -114,6 +143,8 @@ impl PieceSet {
                 egui::Color32::from_rgb(235, 232, 220),
             )
         };
+        let fill = fade(fill, alpha);
+        let outline = fade(outline, alpha);
 
         // Outline: stamp the glyph in a ring around the center, then draw the
         // filled glyph on top.
@@ -147,6 +178,21 @@ impl PieceSet {
     }
 }
 
+/// Multiplies an alpha value by `factor` (0..=255).
+fn fade_alpha(base: u8, factor: u8) -> u8 {
+    (base as u16 * factor as u16 / 255) as u8
+}
+
+/// Scales the opacity of `color` by `factor`.
+fn fade(color: egui::Color32, factor: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        fade_alpha(color.a(), factor),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +223,20 @@ mod tests {
         assert_eq!(PieceSet::glyph(8), ' ');
         assert_eq!(PieceSet::glyph(7), ' ');
         assert_eq!(PieceSet::glyph(255), ' ');
+    }
+
+    #[test]
+    fn alpha_scaling_is_linear() {
+        assert_eq!(fade_alpha(255, 255), 255);
+        assert_eq!(fade_alpha(255, 0), 0);
+        assert_eq!(fade_alpha(200, 128), 100);
+    }
+
+    #[test]
+    fn fade_keeps_rgb_and_scales_alpha() {
+        let faded = fade(egui::Color32::from_rgb(10, 20, 30), 128);
+        // Color32 is premultiplied internally, so compare whole colors.
+        assert_eq!(faded, egui::Color32::from_rgba_unmultiplied(10, 20, 30, 128));
+        assert_eq!(faded.a(), 128);
     }
 }

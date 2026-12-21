@@ -1,0 +1,338 @@
+//! Persisted GUI settings, stored as a plain `key=value` file.
+//!
+//! The file lives at `%APPDATA%\Pawnstorm\settings.ini` when `APPDATA` is set
+//! (the usual case on Windows) and falls back to `settings.ini` in the current
+//! directory. The format is deliberately dependency-free so it can be
+//! inspected and edited by hand; unknown keys and malformed values are simply
+//! ignored on load.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use crate::gui::game::PlayerSide;
+
+/// Strength presets offered by the difficulty combo box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Difficulty {
+    Beginner,
+    Easy,
+    Normal,
+    Strong,
+    Expert,
+    Custom,
+}
+
+impl Difficulty {
+    /// Every preset, in display order.
+    pub const PRESETS: [Difficulty; 6] = [
+        Difficulty::Beginner,
+        Difficulty::Easy,
+        Difficulty::Normal,
+        Difficulty::Strong,
+        Difficulty::Expert,
+        Difficulty::Custom,
+    ];
+
+    /// Human-readable name shown in the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Difficulty::Beginner => "Beginner",
+            Difficulty::Easy => "Easy",
+            Difficulty::Normal => "Normal",
+            Difficulty::Strong => "Strong",
+            Difficulty::Expert => "Expert",
+            Difficulty::Custom => "Custom",
+        }
+    }
+
+    /// Stable lowercase name used in the settings file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Difficulty::Beginner => "beginner",
+            Difficulty::Easy => "easy",
+            Difficulty::Normal => "normal",
+            Difficulty::Strong => "strong",
+            Difficulty::Expert => "expert",
+            Difficulty::Custom => "custom",
+        }
+    }
+
+    /// Parses the settings-file name (case-insensitive).
+    pub fn parse(text: &str) -> Option<Difficulty> {
+        let lowered = text.trim().to_ascii_lowercase();
+        Difficulty::PRESETS
+            .into_iter()
+            .find(|difficulty| difficulty.as_str() == lowered.as_str())
+    }
+
+    /// Search depth for this preset. `custom` is clamped to `1..=12`.
+    pub fn depth(self, custom: u32) -> u32 {
+        match self {
+            Difficulty::Beginner => 2,
+            Difficulty::Easy => 4,
+            Difficulty::Normal => 6,
+            Difficulty::Strong => 8,
+            Difficulty::Expert => 11,
+            Difficulty::Custom => custom.clamp(1, 12),
+        }
+    }
+
+    /// Fixed depth of a named preset, `None` for [`Difficulty::Custom`].
+    pub fn preset_depth(self) -> Option<u32> {
+        match self {
+            Difficulty::Custom => None,
+            other => Some(other.depth(0)),
+        }
+    }
+}
+
+/// Everything the GUI remembers between runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub difficulty: Difficulty,
+    /// Slider value when `difficulty` is [`Difficulty::Custom`].
+    pub custom_depth: u32,
+    /// Path to the NNUE weights file, if one was loaded.
+    pub weights: Option<String>,
+    /// Side the player had in the last game.
+    pub player_side: PlayerSide,
+    /// The welcome window was dismissed.
+    pub help_seen: bool,
+    /// Board orientation at the end of the last session.
+    pub flipped: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            difficulty: Difficulty::Normal,
+            custom_depth: 6,
+            weights: None,
+            player_side: PlayerSide::White,
+            help_seen: false,
+            flipped: false,
+        }
+    }
+}
+
+impl Settings {
+    /// Default location: `%APPDATA%\Pawnstorm\settings.ini`, else `settings.ini`.
+    pub fn default_path() -> PathBuf {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            if !appdata.is_empty() {
+                return PathBuf::from(appdata).join("Pawnstorm").join("settings.ini");
+            }
+        }
+        PathBuf::from("settings.ini")
+    }
+
+    /// Loads the settings from the default location (missing file = defaults).
+    pub fn load() -> Settings {
+        Settings::load_from(&Settings::default_path())
+    }
+
+    /// Loads the settings from `path` (missing file = defaults).
+    pub fn load_from(path: &Path) -> Settings {
+        let mut settings = Settings::default();
+        if let Ok(text) = std::fs::read_to_string(path) {
+            settings.apply_text(&text);
+        }
+        settings
+    }
+
+    /// Saves the settings to the default location, creating the directory.
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_to(&Settings::default_path())
+    }
+
+    /// Saves the settings to `path`, creating missing parent directories.
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir)?;
+            }
+        }
+        std::fs::write(path, self.to_text())
+    }
+
+    /// Serialized `key=value` form (also what [`Settings::save`] writes).
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("# Pawnstorm settings. Delete this file to reset.\n");
+        let _ = writeln!(out, "difficulty={}", self.difficulty.as_str());
+        let _ = writeln!(out, "custom_depth={}", self.custom_depth.clamp(1, 12));
+        let _ = writeln!(out, "weights={}", self.weights.as_deref().unwrap_or(""));
+        let _ = writeln!(
+            out,
+            "player_side={}",
+            match self.player_side {
+                PlayerSide::White => "white",
+                PlayerSide::Black => "black",
+            }
+        );
+        let _ = writeln!(out, "help_seen={}", self.help_seen);
+        let _ = writeln!(out, "flipped={}", self.flipped);
+        out
+    }
+
+    /// Applies the `key=value` lines of `text` on top of the current values.
+    fn apply_text(&mut self, text: &str) {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let (key, value) = (key.trim(), value.trim());
+            match key {
+                "difficulty" => {
+                    if let Some(difficulty) = Difficulty::parse(value) {
+                        self.difficulty = difficulty;
+                    }
+                }
+                "custom_depth" => {
+                    if let Ok(depth) = value.parse::<u32>() {
+                        self.custom_depth = depth.clamp(1, 12);
+                    }
+                }
+                "weights" => {
+                    self.weights = if value.is_empty() {
+                        None
+                    } else {
+                        Some(value.to_owned())
+                    };
+                }
+                "player_side" => match value.to_ascii_lowercase().as_str() {
+                    "white" => self.player_side = PlayerSide::White,
+                    "black" => self.player_side = PlayerSide::Black,
+                    _ => {}
+                },
+                "help_seen" => {
+                    if let Ok(seen) = value.parse::<bool>() {
+                        self.help_seen = seen;
+                    }
+                }
+                "flipped" => {
+                    if let Ok(flipped) = value.parse::<bool>() {
+                        self.flipped = flipped;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A unique temp path per test so the tests can run in parallel.
+    fn temp_path(name: &str) -> PathBuf {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("pawnstorm-settings-{}-{name}-{n}.ini", std::process::id()))
+    }
+
+    #[test]
+    fn defaults_are_sane() {
+        let settings = Settings::default();
+        assert_eq!(settings.difficulty, Difficulty::Normal);
+        assert_eq!(settings.custom_depth, 6);
+        assert_eq!(settings.weights, None);
+        assert_eq!(settings.player_side, PlayerSide::White);
+        assert!(!settings.help_seen);
+        assert!(!settings.flipped);
+    }
+
+    #[test]
+    fn settings_roundtrip_through_a_file() {
+        let path = temp_path("roundtrip");
+        let original = Settings {
+            difficulty: Difficulty::Expert,
+            custom_depth: 11,
+            weights: Some(r"C:\models\pawnstorm big.psw".to_owned()),
+            player_side: PlayerSide::Black,
+            help_seen: true,
+            flipped: true,
+        };
+        original.save_to(&path).expect("save");
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded, original);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_creates_missing_directories() {
+        let path = temp_path("nested").join("sub").join("settings.ini");
+        Settings::default().save_to(&path).expect("save");
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn missing_file_loads_defaults() {
+        let path = temp_path("missing");
+        assert_eq!(Settings::load_from(&path), Settings::default());
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_values_are_ignored() {
+        let path = temp_path("ignored");
+        std::fs::write(
+            &path,
+            "# a comment\n; another\nbogus=1\ndifficulty=impossible\nhelp_seen=maybe\nflipped=perhaps\ncustom_depth=99\n",
+        )
+        .unwrap();
+        let settings = Settings::load_from(&path);
+        // Invalid values keep the defaults; the out-of-range depth is clamped.
+        assert_eq!(settings.difficulty, Difficulty::Normal);
+        assert!(!settings.help_seen);
+        assert!(!settings.flipped);
+        assert_eq!(settings.custom_depth, 12);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn values_may_contain_equals_signs() {
+        let path = temp_path("equals");
+        std::fs::write(&path, "weights=C:\\models\\w=1\\net.psw\n").unwrap();
+        let settings = Settings::load_from(&path);
+        assert_eq!(settings.weights.as_deref(), Some(r"C:\models\w=1\net.psw"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn empty_weights_means_classical() {
+        let path = temp_path("empty-weights");
+        std::fs::write(&path, "weights=\n").unwrap();
+        assert_eq!(Settings::load_from(&path).weights, None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn difficulty_depths() {
+        assert_eq!(Difficulty::Beginner.depth(9), 2);
+        assert_eq!(Difficulty::Easy.depth(9), 4);
+        assert_eq!(Difficulty::Normal.depth(9), 6);
+        assert_eq!(Difficulty::Strong.depth(9), 8);
+        assert_eq!(Difficulty::Expert.depth(9), 11);
+        assert_eq!(Difficulty::Custom.depth(7), 7);
+        // The custom slider is clamped to the documented range.
+        assert_eq!(Difficulty::Custom.depth(0), 1);
+        assert_eq!(Difficulty::Custom.depth(13), 12);
+    }
+
+    #[test]
+    fn difficulty_names_roundtrip() {
+        for difficulty in Difficulty::PRESETS {
+            assert_eq!(Difficulty::parse(difficulty.as_str()), Some(difficulty));
+            assert_eq!(Difficulty::parse(difficulty.label()), Some(difficulty));
+            assert_eq!(difficulty.label(), format!("{:?}", difficulty));
+        }
+        assert_eq!(Difficulty::parse("  EXPERT "), Some(Difficulty::Expert));
+        assert_eq!(Difficulty::parse("grandmaster"), None);
+    }
+}
