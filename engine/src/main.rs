@@ -5,6 +5,8 @@ use pawnstorm_engine::{arena, bench, board::perft, play, selfplay, uci, Position
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
+        // Double-clicked or run bare: start the terminal UI.
+        None => play::run(&play::PlayConfig::default()),
         Some("uci") => {
             uci::uci_loop();
             Ok(())
@@ -96,17 +98,12 @@ fn main() {
                 "usage: pawnstorm evalnnue <weights.psw>  (FENs on stdin)",
             )),
         },
+        Some("help") | Some("--help") | Some("-h") => {
+            print_usage();
+            Ok(())
+        }
         _ => {
-            eprintln!(
-                "Pawnstorm engine\n\n\
-                 usage:\n  \
-                 pawnstorm play [--depth N] [--time MS] [--weights F] [--black]   terminal chess UI\n  \
-                 pawnstorm uci              UCI front end\n  \
-                 pawnstorm perft [depth] [fen]   movegen perft\n  \
-                 pawnstorm bench [search]        benchmark suite\n  \
-                 pawnstorm selfplay [options]    generate self-play training data\n  \
-                 pawnstorm arena [options]       head-to-head match between two evaluators"
-            );
+            print_usage();
             Ok(())
         }
     };
@@ -114,6 +111,20 @@ fn main() {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
+}
+
+fn print_usage() {
+    eprintln!(
+        "Pawnstorm engine\n\n\
+         usage:\n  \
+         pawnstorm                  terminal chess UI (same as 'pawnstorm play')\n  \
+         pawnstorm play [--depth N] [--time MS] [--weights F] [--black]   terminal chess UI\n  \
+         pawnstorm uci              UCI front end\n  \
+         pawnstorm perft [depth] [fen]   movegen perft\n  \
+         pawnstorm bench [search]        benchmark suite\n  \
+         pawnstorm selfplay [options]    generate self-play training data\n  \
+         pawnstorm arena [options]       head-to-head match between two evaluators"
+    );
 }
 
 /// Prints the NNUE integer evaluation of every FEN read from stdin.
