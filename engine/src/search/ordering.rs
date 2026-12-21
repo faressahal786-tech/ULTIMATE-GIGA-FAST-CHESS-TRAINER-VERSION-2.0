@@ -49,10 +49,10 @@ impl MoveOrderer {
         }
     }
 
-    /// Ordering score for `mv` at the given ply. `prev` is the move that led
-    /// to this position (for the counter-move heuristic).
+    /// Ordering score for `mv` at the given ply. `counter` is the counter
+    /// move for the move that led to this position (computed once per node).
     #[inline]
-    pub fn score(&self, pos: &Position, mv: Move, tt_move: Move, ply: usize, prev: Move) -> i32 {
+    pub fn score(&self, pos: &Position, mv: Move, tt_move: Move, ply: usize, counter: Move) -> i32 {
         if mv == tt_move {
             return SCORE_TT;
         }
@@ -82,7 +82,7 @@ impl MoveOrderer {
         if self.killers[ply][1] == mv {
             return SCORE_KILLER;
         }
-        if !prev.is_none() && self.counter[prev.from() as usize][prev.to() as usize] == mv {
+        if counter == mv {
             return SCORE_COUNTER;
         }
         let side = pos.side as usize;

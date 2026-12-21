@@ -83,6 +83,26 @@ fn sliding_attacks(sq: u8, occ: Bitboard, dirs: &[(i8, i8); 4]) -> Bitboard {
     attacks
 }
 
+/// Squares strictly between `a` and `b` when they share a rank, file or
+/// diagonal (empty otherwise). Used once at startup to fill the between table.
+fn between_squares(a: u8, b: u8) -> Bitboard {
+    let (fa, ra) = ((a & 7) as i8, (a >> 3) as i8);
+    let (fb, rb) = ((b & 7) as i8, (b >> 3) as i8);
+    let (df, dr) = (fb - fa, rb - ra);
+    if !(df == 0 || dr == 0 || df.abs() == dr.abs()) {
+        return 0;
+    }
+    let (sf, sr) = (df.signum(), dr.signum());
+    let mut mask = 0;
+    let (mut f, mut r) = (fa + sf, ra + sr);
+    while (f, r) != (fb, rb) {
+        mask |= bb((r * 8 + f) as u8);
+        f += sf;
+        r += sr;
+    }
+    mask
+}
+
 /// Relevant occupancy mask: the squares on `sq`'s rays that can change its
 /// attacks. Edge squares are excluded because a blocker there does not hide
 /// anything beyond it.
@@ -272,6 +292,10 @@ pub(crate) struct AttackTables {
     pub(crate) king: [Bitboard; 64],
     /// `pawn[color][sq]`: squares attacked by a pawn of `color` on `sq`.
     pub(crate) pawn: [[Bitboard; 64]; 2],
+    /// `between[a << 6 | b]`: squares strictly between `a` and `b` when they
+    /// share a rank, file or diagonal (0 otherwise). Indexed in movegen for
+    /// pin lines and check masks.
+    pub(crate) between: [Bitboard; 4096],
     pub(crate) rook: Slider,
     pub(crate) bishop: Slider,
 }
@@ -280,6 +304,12 @@ static TABLES: LazyLock<AttackTables> = LazyLock::new(|| {
     let mut knight = [0u64; 64];
     let mut king = [0u64; 64];
     let mut pawn = [[0u64; 64]; 2];
+    let mut between = [0u64; 4096];
+    for a in 0..64u8 {
+        for b in 0..64u8 {
+            between[(a as usize) << 6 | b as usize] = between_squares(a, b);
+        }
+    }
     for sq in 0..64 {
         knight[sq] = leaper_attacks(sq as u8, &KNIGHT_DELTAS);
         king[sq] = leaper_attacks(sq as u8, &KING_DELTAS);
@@ -295,6 +325,7 @@ static TABLES: LazyLock<AttackTables> = LazyLock::new(|| {
         knight,
         king,
         pawn,
+        between,
         rook,
         bishop,
     }

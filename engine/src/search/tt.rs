@@ -73,6 +73,23 @@ impl TranspositionTable {
         }
     }
 
+    /// Prefetches the cache line holding `key`'s entry. Called right after a
+    /// move is made so the child node's probe finds the entry in cache.
+    #[inline]
+    pub fn prefetch(&self, key: u64) {
+        let _ = key;
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            let idx = (key as usize) & self.mask;
+            // SAFETY: idx is a valid index into the table; prefetch of a
+            // mapped address is a no-op hint that cannot fault.
+            unsafe {
+                _mm_prefetch(self.entries.as_ptr().add(idx) as *const i8, _MM_HINT_T0);
+            }
+        }
+    }
+
     #[inline]
     pub fn store(&mut self, key: u64, mv: Move, score: i32, depth: u8, bound: u8) {
         let e = &mut self.entries[(key as usize) & self.mask];

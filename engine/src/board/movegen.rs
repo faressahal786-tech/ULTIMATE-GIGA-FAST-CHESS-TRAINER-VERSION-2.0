@@ -51,6 +51,18 @@ impl MoveList {
         }
     }
 
+    /// `push` without the capacity branch, for callers that can prove the
+    /// list never exceeds `MAX_MOVES` (fully legal move lists hold at most
+    /// 218 moves).
+    #[inline(always)]
+    fn push_unchecked(&mut self, mv: Move) {
+        debug_assert!(self.len < MAX_MOVES);
+        // SAFETY: the array has MAX_MOVES slots and the caller guarantees
+        // len < MAX_MOVES.
+        unsafe { self.moves.get_unchecked_mut(self.len).write(mv) };
+        self.len += 1;
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.len
@@ -128,24 +140,10 @@ impl Default for MoveList {
 }
 
 /// Squares strictly between `a` and `b` when they share a rank, file or
-/// diagonal (empty otherwise).
-#[inline]
-fn between(a: u8, b: u8) -> Bitboard {
-    let (fa, ra) = ((a & 7) as i8, (a >> 3) as i8);
-    let (fb, rb) = ((b & 7) as i8, (b >> 3) as i8);
-    let (df, dr) = (fb - fa, rb - ra);
-    if !(df == 0 || dr == 0 || df.abs() == dr.abs()) {
-        return 0;
-    }
-    let (sf, sr) = (df.signum(), dr.signum());
-    let mut mask = 0;
-    let (mut f, mut r) = (fa + sf, ra + sr);
-    while (f, r) != (fb, rb) {
-        mask |= bb((r * 8 + f) as u8);
-        f += sf;
-        r += sr;
-    }
-    mask
+/// diagonal (empty otherwise), from the precomputed table.
+#[inline(always)]
+fn between(a: u8, b: u8, t: &magics::AttackTables) -> Bitboard {
+    t.between[(((a & 63) as usize) << 6) | (b & 63) as usize]
 }
 
 /// All squares attacked by `them`, with sliding attacks resolved against
@@ -254,22 +252,47 @@ fn push_pawn_move(list: &mut MoveList, from: u8, to: u8) {
     }
 }
 
+/// Emits the legal pawn moves for a set of destinations: ordinary moves in
+/// one loop, promotions (masked by `promo_mask`) expanded to four each. The
+/// common path never tests a rank.
+#[inline(always)]
+fn push_pawn_set(list: &mut MoveList, mut tos: Bitboard, from_delta: i8, promo_mask: Bitboard) {
+    let mut promo = tos & promo_mask;
+    if promo != 0 {
+        tos ^= promo;
+    }
+    while tos != 0 {
+        let to = pop_lsb(&mut tos);
+        list.push_unchecked(Move::new((to as i8 - from_delta) as u8, to));
+    }
+    while promo != 0 {
+        let to = pop_lsb(&mut promo);
+        let from = (to as i8 - from_delta) as u8;
+        list.push_unchecked(Move::with_promo(from, to, QUEEN as u8));
+        list.push_unchecked(Move::with_promo(from, to, ROOK as u8));
+        list.push_unchecked(Move::with_promo(from, to, BISHOP as u8));
+        list.push_unchecked(Move::with_promo(from, to, KNIGHT as u8));
+    }
+}
+
 /// Pin lines for the pinned pieces of one side. A piece can be pinned once
 /// and pins lie on the eight king rays, so eight entries always suffice.
 const MAX_PINS: usize = 8;
 
 struct Pins {
-    squares: [u8; MAX_PINS],
-    lines: [Bitboard; MAX_PINS],
+    squares: [MaybeUninit<u8>; MAX_PINS],
+    lines: [MaybeUninit<Bitboard>; MAX_PINS],
     len: usize,
 }
 
 impl Pins {
     #[inline]
     fn new() -> Pins {
+        // Entries past `len` stay uninitialized: pins are rare, so zeroing
+        // the arrays on every node would be pure waste.
         Pins {
-            squares: [0; MAX_PINS],
-            lines: [0; MAX_PINS],
+            squares: [MaybeUninit::uninit(); MAX_PINS],
+            lines: [MaybeUninit::uninit(); MAX_PINS],
             len: 0,
         }
     }
@@ -277,9 +300,11 @@ impl Pins {
     #[inline]
     fn push(&mut self, sq: u8, line: Bitboard) {
         debug_assert!(self.len < MAX_PINS);
-        self.squares[self.len] = sq;
-        self.lines[self.len] = line;
-        self.len += 1;
+        if self.len < MAX_PINS {
+            self.squares[self.len].write(sq);
+            self.lines[self.len].write(line);
+            self.len += 1;
+        }
     }
 
     /// The pin line of `sq` (only called for pinned squares).
@@ -287,8 +312,9 @@ impl Pins {
     fn line(&self, sq: u8) -> Bitboard {
         let mut i = 0;
         while i < self.len {
-            if self.squares[i] == sq {
-                return self.lines[i];
+            // SAFETY: the first `len` entries are initialized by push.
+            if unsafe { self.squares[i].assume_init() } == sq {
+                return unsafe { self.lines[i].assume_init() };
             }
             i += 1;
         }
@@ -360,7 +386,7 @@ fn generate<const NOISY: bool>(pos: &Position, list: &mut MoveList) {
         return;
     }
     let target = if checkers != 0 {
-        between(ksq, lsb(checkers)) | checkers
+        between(ksq, lsb(checkers), t) | checkers
     } else {
         !our
     };
@@ -374,7 +400,7 @@ fn generate<const NOISY: bool>(pos: &Position, list: &mut MoveList) {
         (t.rook.attacks(ksq, 0) & rook_queens) | (t.bishop.attacks(ksq, 0) & bishop_queens);
     while snipers != 0 {
         let sniper = pop_lsb(&mut snipers);
-        let ray = between(ksq, sniper);
+        let ray = between(ksq, sniper, t);
         let blockers = ray & occ;
         if blockers != 0 && blockers & (blockers - 1) == 0 {
             let blocker = lsb(blockers);
@@ -389,56 +415,36 @@ fn generate<const NOISY: bool>(pos: &Position, list: &mut MoveList) {
     let empty = !occ;
     let free = pawns & !pinned;
     if us == WHITE {
-        let mut ne = ((free & !FILE_H) << 9) & their & target;
-        let mut nw = ((free & !FILE_A) << 7) & their & target;
-        while ne != 0 {
-            let to = pop_lsb(&mut ne);
-            push_pawn_move(list, to - 9, to);
-        }
-        while nw != 0 {
-            let to = pop_lsb(&mut nw);
-            push_pawn_move(list, to - 7, to);
-        }
+        push_pawn_set(list, ((free & !FILE_H) << 9) & their & target, 9, RANK_8);
+        push_pawn_set(list, ((free & !FILE_A) << 7) & their & target, 7, RANK_8);
         let single_all = (free << 8) & empty;
-        let mut double = ((single_all & RANK_3) << 8) & empty & target;
-        let mut single = single_all & target;
+        let double = ((single_all & RANK_3) << 8) & empty & target;
+        let single = single_all & target;
         if NOISY {
-            single &= RANK_8;
-            double = 0;
-        }
-        while single != 0 {
-            let to = pop_lsb(&mut single);
-            push_pawn_move(list, to - 8, to);
-        }
-        while double != 0 {
-            let to = pop_lsb(&mut double);
-            list.push(Move::new(to - 16, to));
+            push_pawn_set(list, single & RANK_8, 8, RANK_8);
+        } else {
+            push_pawn_set(list, single, 8, RANK_8);
+            let mut double = double;
+            while double != 0 {
+                let to = pop_lsb(&mut double);
+                list.push_unchecked(Move::new(to - 16, to));
+            }
         }
     } else {
-        let mut sw = ((free & !FILE_A) >> 9) & their & target;
-        let mut se = ((free & !FILE_H) >> 7) & their & target;
-        while sw != 0 {
-            let to = pop_lsb(&mut sw);
-            push_pawn_move(list, to + 9, to);
-        }
-        while se != 0 {
-            let to = pop_lsb(&mut se);
-            push_pawn_move(list, to + 7, to);
-        }
+        push_pawn_set(list, ((free & !FILE_A) >> 9) & their & target, -9, RANK_1);
+        push_pawn_set(list, ((free & !FILE_H) >> 7) & their & target, -7, RANK_1);
         let single_all = (free >> 8) & empty;
-        let mut double = ((single_all & RANK_6) >> 8) & empty & target;
-        let mut single = single_all & target;
+        let double = ((single_all & RANK_6) >> 8) & empty & target;
+        let single = single_all & target;
         if NOISY {
-            single &= RANK_1;
-            double = 0;
-        }
-        while single != 0 {
-            let to = pop_lsb(&mut single);
-            push_pawn_move(list, to + 8, to);
-        }
-        while double != 0 {
-            let to = pop_lsb(&mut double);
-            list.push(Move::new(to + 16, to));
+            push_pawn_set(list, single & RANK_1, -8, RANK_1);
+        } else {
+            push_pawn_set(list, single, -8, RANK_1);
+            let mut double = double;
+            while double != 0 {
+                let to = pop_lsb(&mut double);
+                list.push_unchecked(Move::new(to + 16, to));
+            }
         }
     }
 
@@ -489,7 +495,7 @@ fn generate<const NOISY: bool>(pos: &Position, list: &mut MoveList) {
         while froms != 0 {
             let from = pop_lsb(&mut froms);
             if en_passant_legal(pos, from, to) {
-                list.push(Move::new(from, to));
+                list.push_unchecked(Move::new(from, to));
             }
         }
     }
@@ -534,6 +540,179 @@ fn generate<const NOISY: bool>(pos: &Position, list: &mut MoveList) {
     );
 }
 
+/// Counts the legal pawn moves in `tos`, where every destination that hits
+/// `promo_mask` expands to four promotion moves.
+#[inline(always)]
+fn set_count(tos: Bitboard, promo_mask: Bitboard) -> usize {
+    (tos.count_ones() + 3 * (tos & promo_mask).count_ones()) as usize
+}
+
+/// Counts the legal moves of the side to move without materializing them.
+///
+/// This mirrors the quiet path of `generate` exactly, but every destination
+/// set is counted with `popcount` instead of being pushed into a list. It is
+/// used by perft at depth 1, where only the number of leaves matters.
+fn count_legal(pos: &Position) -> usize {
+    let us = pos.side as usize;
+    let them = us ^ 1;
+    let ksq = pos.kings[us];
+    let occ = pos.occupancy();
+    let our = pos.colors[us];
+    let their = pos.colors[them];
+    let t = magics::tables();
+
+    let occ_nk = occ ^ bb(ksq);
+    let danger = attacks_by(t, pos, them, occ_nk);
+
+    let mut count = (t.king[(ksq & 63) as usize] & !our & !danger).count_ones() as usize;
+
+    if pos.castling != 0 {
+        let king_home = if us == WHITE { 4u8 } else { 60u8 };
+        if ksq == king_home {
+            count += castling_legal(pos, Move::new(king_home, king_home + 2), danger) as usize;
+            count += castling_legal(pos, Move::new(king_home, king_home - 2), danger) as usize;
+        }
+    }
+
+    let checkers = if danger & bb(ksq) != 0 {
+        attackers_to(t, pos, ksq, occ) & their
+    } else {
+        0
+    };
+    if checkers.count_ones() > 1 {
+        return count;
+    }
+    let target = if checkers != 0 {
+        between(ksq, lsb(checkers), t) | checkers
+    } else {
+        !our
+    };
+
+    let rook_queens = (pos.pieces[ROOK - 1] | pos.pieces[QUEEN - 1]) & their;
+    let bishop_queens = (pos.pieces[BISHOP - 1] | pos.pieces[QUEEN - 1]) & their;
+    let mut pinned = 0;
+    let mut pins = Pins::new();
+    let mut snipers =
+        (t.rook.attacks(ksq, 0) & rook_queens) | (t.bishop.attacks(ksq, 0) & bishop_queens);
+    while snipers != 0 {
+        let sniper = pop_lsb(&mut snipers);
+        let ray = between(ksq, sniper, t);
+        let blockers = ray & occ;
+        if blockers != 0 && blockers & (blockers - 1) == 0 {
+            let blocker = lsb(blockers);
+            pinned |= bb(blocker);
+            pins.push(blocker, ray | bb(sniper) | bb(ksq));
+        }
+    }
+
+    // Pawns: set-wise for the unpinned ones, promotions expanded by four.
+    let pawns = pos.pieces[PAWN - 1] & our;
+    let empty = !occ;
+    let free = pawns & !pinned;
+    if us == WHITE {
+        count += set_count(((free & !FILE_H) << 9) & their & target, RANK_8);
+        count += set_count(((free & !FILE_A) << 7) & their & target, RANK_8);
+        let single_all = (free << 8) & empty;
+        count += set_count(single_all & target, RANK_8);
+        count += (((single_all & RANK_3) << 8) & empty & target).count_ones() as usize;
+    } else {
+        count += set_count(((free & !FILE_A) >> 9) & their & target, RANK_1);
+        count += set_count(((free & !FILE_H) >> 7) & their & target, RANK_1);
+        let single_all = (free >> 8) & empty;
+        count += set_count(single_all & target, RANK_1);
+        count += (((single_all & RANK_6) >> 8) & empty & target).count_ones() as usize;
+    }
+
+    // Pinned pawns, one by one (rare).
+    let mut pp = pawns & pinned;
+    while pp != 0 {
+        let from = pop_lsb(&mut pp);
+        let line = pins.line(from);
+        let mut caps = t.pawn[us][from as usize] & their & target & line;
+        while caps != 0 {
+            let to = pop_lsb(&mut caps);
+            count += if rank_of(to) == 0 || rank_of(to) == 7 { 4 } else { 1 };
+        }
+        if us == WHITE {
+            if rank_of(from) < 7 {
+                let one = from + 8;
+                if bb(one) & empty & line & target != 0 {
+                    count += if one >= 56 { 4 } else { 1 };
+                    if rank_of(from) == 1 {
+                        let two = from + 16;
+                        if bb(two) & empty & line & target != 0 {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        } else if rank_of(from) > 0 {
+            let one = from - 8;
+            if bb(one) & empty & line & target != 0 {
+                count += if one < 8 { 4 } else { 1 };
+                if rank_of(from) == 6 {
+                    let two = from - 16;
+                    if bb(two) & empty & line & target != 0 {
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // En passant.
+    if pos.ep != NO_SQUARE {
+        let to = pos.ep;
+        let mut froms = t.pawn[them][to as usize] & pawns;
+        while froms != 0 {
+            let from = pop_lsb(&mut froms);
+            if en_passant_legal(pos, from, to) {
+                count += 1;
+            }
+        }
+    }
+
+    // Knights and sliders.
+    let mut from_bb = pos.pieces[KNIGHT - 1] & our;
+    while from_bb != 0 {
+        let from = pop_lsb(&mut from_bb);
+        let mut att = t.knight[(from & 63) as usize] & target;
+        if pinned & bb(from) != 0 {
+            att &= pins.line(from);
+        }
+        count += att.count_ones() as usize;
+    }
+    let mut from_bb = pos.pieces[BISHOP - 1] & our;
+    while from_bb != 0 {
+        let from = pop_lsb(&mut from_bb);
+        let mut att = t.bishop.attacks(from, occ) & target;
+        if pinned & bb(from) != 0 {
+            att &= pins.line(from);
+        }
+        count += att.count_ones() as usize;
+    }
+    let mut from_bb = pos.pieces[ROOK - 1] & our;
+    while from_bb != 0 {
+        let from = pop_lsb(&mut from_bb);
+        let mut att = t.rook.attacks(from, occ) & target;
+        if pinned & bb(from) != 0 {
+            att &= pins.line(from);
+        }
+        count += att.count_ones() as usize;
+    }
+    let mut from_bb = pos.pieces[QUEEN - 1] & our;
+    while from_bb != 0 {
+        let from = pop_lsb(&mut from_bb);
+        let mut att = (t.rook.attacks(from, occ) | t.bishop.attacks(from, occ)) & target;
+        if pinned & bb(from) != 0 {
+            att &= pins.line(from);
+        }
+        count += att.count_ones() as usize;
+    }
+
+    count
+}
+
 #[inline(always)]
 fn gen_piece<F: Fn(u8, Bitboard) -> Bitboard>(
     list: &mut MoveList,
@@ -551,7 +730,7 @@ fn gen_piece<F: Fn(u8, Bitboard) -> Bitboard>(
             att &= pins.line(from);
         }
         while att != 0 {
-            list.push(Move::new(from, pop_lsb(&mut att)));
+            list.push_unchecked(Move::new(from, pop_lsb(&mut att)));
         }
     }
 }
@@ -681,11 +860,13 @@ pub fn perft(pos: &mut Position, depth: u32) -> u64 {
     if depth == 0 {
         return 1;
     }
+    if depth == 1 {
+        // Bulk counting: the leaf count is the number of legal moves, and
+        // count_legal gets it without building the move list.
+        return count_legal(pos) as u64;
+    }
     let mut list = MoveList::new();
     generate_legal(pos, &mut list);
-    if depth == 1 {
-        return list.len() as u64;
-    }
     let mut nodes = 0;
     let mut i = 0;
     while i < list.len() {

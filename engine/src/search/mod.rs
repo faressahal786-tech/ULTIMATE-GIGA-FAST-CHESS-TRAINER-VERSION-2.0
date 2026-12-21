@@ -6,6 +6,7 @@ pub mod ordering;
 pub mod timeman;
 pub mod tt;
 
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -125,6 +126,8 @@ impl Searcher {
             move_path: [Move::NONE; MAX_PLY],
             ext_used: [0; MAX_PLY],
             no_null: false,
+            ln_depth: std::array::from_fn(|i| (i as f64).ln()),
+            ln_move: std::array::from_fn(|i| (i as f64).ln()),
             pv: [[Move::NONE; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
             root_moves: self.root_moves.clone(),
@@ -271,6 +274,10 @@ struct Ctx<'a> {
     ext_used: [u8; MAX_PLY],
     /// Set while a null-move verification search runs.
     no_null: bool,
+    /// Precomputed natural logs (LMR is log(depth) * log(move index); the
+    /// table replaces two `f64::ln` calls per reduced move).
+    ln_depth: [f64; MAX_PLY],
+    ln_move: [f64; 256],
     pv: [[Move; MAX_PLY]; MAX_PLY],
     pv_len: [usize; MAX_PLY],
     /// Root move restriction (analysis / MultiPV).
@@ -304,9 +311,21 @@ impl Ctx<'_> {
         false
     }
 
+    /// Repetition detection over the current path. A position can only
+    /// repeat since the last irreversible move (halfmove clock), and only at
+    /// an even distance (same side to move), so the scan is short in the
+    /// middlegame instead of walking the whole path.
     #[inline]
-    fn is_repetition(&self, key: u64, ply: usize) -> bool {
-        self.path[..ply].contains(&key)
+    fn is_repetition(&self, key: u64, ply: usize, halfmove: usize) -> bool {
+        let first = ply.saturating_sub(halfmove);
+        let mut i = ply;
+        while i >= first + 2 {
+            i -= 2;
+            if self.path[i] == key {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -329,6 +348,27 @@ fn insufficient_material(pos: &Position) -> bool {
     minors <= 1
 }
 
+/// Packs an ordering score, the (inverted) move index and the move itself
+/// into one word. Bigger is better; equal scores keep generation order
+/// because a lower index compares greater.
+#[inline(always)]
+fn pack_move(score: i32, index: usize, mv: Move) -> u64 {
+    (((score as u32) ^ 0x8000_0000) as u64) << 24
+        | ((255 - index) as u64) << 16
+        | mv.raw() as u64
+}
+
+#[inline(always)]
+fn unpack_score(packed: u64) -> i32 {
+    (((packed >> 24) as u32) ^ 0x8000_0000) as i32
+}
+
+/// Replaces only the score bits of a packed entry.
+#[inline(always)]
+fn repack(packed: u64, score: i32) -> u64 {
+    (packed & 0x00FF_FFFF) | ((((score as u32) ^ 0x8000_0000) as u64) << 24)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn negamax(
     ctx: &mut Ctx,
@@ -342,7 +382,10 @@ fn negamax(
     ctx.path[ply] = pos.key;
 
     if ply > 0 {
-        if pos.halfmove >= 100 || ctx.is_repetition(pos.key, ply) || insufficient_material(pos) {
+        if pos.halfmove >= 100
+            || ctx.is_repetition(pos.key, ply, pos.halfmove as usize)
+            || insufficient_material(pos)
+        {
             return 0;
         }
     }
@@ -393,11 +436,14 @@ fn negamax(
     }
 
     if depth <= 0 {
-        return quiescence(ctx, pos, alpha, beta, ply);
+        return quiescence(ctx, pos, alpha, beta, ply, in_check);
     }
 
     let static_eval = if in_check {
         -MATE_SCORE
+    } else if pv_node {
+        // Only used by non-PV pruning below; skip the (expensive) eval.
+        0
     } else {
         ctx.eval.evaluate(pos)
     };
@@ -468,29 +514,46 @@ fn negamax(
     let mut best_move = Move::NONE;
     let mut moves_searched = 0i32;
 
-    // Score every move once, then run a selection sort over the scores. SEE
+    // Score every move once, then run a selection sort. Score, inverse
+    // index and move are packed into one u64 so selecting the best entry is
+    // a single word compare, and the selected entry is swapped into a
+    // consumed prefix instead of rescanning the whole list every time. SEE
     // is computed lazily, only for captures that actually get selected.
     let n = list.len();
     let prev = ctx.move_path[ply];
-    let mut scores = [0i32; crate::board::movegen::MAX_MOVES];
-    for (j, s) in scores.iter_mut().enumerate().take(n) {
-        *s = ctx.orderer.score(pos, list.get(j), tt_move, ply, prev);
+    let counter = if prev.is_none() {
+        Move::NONE
+    } else {
+        ctx.orderer.counter[prev.from() as usize][prev.to() as usize]
+    };
+    let mut packed = [MaybeUninit::<u64>::uninit(); crate::board::movegen::MAX_MOVES];
+    for (j, mv) in list.iter().enumerate() {
+        packed[j].write(pack_move(
+            ctx.orderer.score(pos, mv, tt_move, ply, counter),
+            j,
+            mv,
+        ));
     }
 
-    let mut remaining = n;
-    while remaining > 0 {
-        let mut best = usize::MAX;
-        let mut best_ord = i32::MIN;
-        for j in 0..n {
-            if scores[j] > best_ord {
-                best_ord = scores[j];
+    let mut idx = 0usize;
+    let mut end = n;
+    while idx < end {
+        // Select the best of the unconsumed entries.
+        let mut best = idx;
+        // SAFETY: entries [idx, end) were initialized above.
+        let mut best_val = unsafe { *packed[idx].assume_init_ref() };
+        for j in idx + 1..end {
+            let v = unsafe { *packed[j].assume_init_ref() };
+            if v > best_val {
+                best_val = v;
                 best = j;
             }
         }
-        if best == usize::MAX {
-            break;
+        if best != idx {
+            packed.swap(idx, best);
         }
-        let mv = list.get(best);
+        let best_ord = unpack_score(best_val);
+        let mv = Move::from_raw(best_val as u16);
         let is_quiet = !pos.is_capture(mv) && mv.promo() == 0;
 
         // Lazy SEE for captures: defer losing ones to the end (or prune).
@@ -498,18 +561,20 @@ fn negamax(
         if !is_quiet && best_ord > -900_000 {
             let s = see(pos, mv);
             if s < 0 {
-                scores[best] = -1_000_000 + (best_ord - ordering::SCORE_CAPTURE).clamp(0, 999);
                 if !pv_node || depth <= 2 {
-                    scores[best] = i32::MIN;
-                    remaining -= 1;
+                    // Drop it from the active range.
+                    end -= 1;
+                    packed.swap(idx, end);
+                } else {
+                    let lower =
+                        -1_000_000 + (best_ord - ordering::SCORE_CAPTURE).clamp(0, 999);
+                    packed[idx].write(repack(best_val, lower));
                 }
                 continue;
             }
-            scores[best] += s;
         }
 
-        scores[best] = i32::MIN;
-        remaining -= 1;
+        idx += 1;
 
         if !pv_node && !in_check && is_quiet && best_score > -MATE_THRESHOLD {
             // Late move pruning.
@@ -525,21 +590,26 @@ fn negamax(
         ctx.move_path[ply + 1] = mv;
         ctx.eval.push(pos, mv);
         let undo = pos.make_move(mv);
+        // The child probes this key first; start the cache line early.
+        ctx.tt.prefetch(pos.key);
         let new_depth = depth - 1;
         let score;
         if moves_searched == 0 {
             score = -negamax(ctx, pos, new_depth, -beta, -alpha, ply + 1);
         } else {
             let mut r = 0;
-            if depth >= 3 && moves_searched >= 3 && is_quiet {
-                // Log-log reduction with a bonus for moves ordering likes.
-                let l = (moves_searched as f64).ln();
-                let d = (depth as f64).ln();
-                let mut red = (0.77 + 0.30 * l * d) as i32;
-                if best_ord >= ordering::SCORE_KILLER {
+            if depth >= 3 && moves_searched >= 3 {
+                // Log-log reduction; captures are reduced too (late captures
+                // are usually refuted by the quieter search and re-searched
+                // when they fail high).
+                let l = ctx.ln_move[moves_searched.min(255) as usize];
+                let d = ctx.ln_depth[(depth as usize).min(MAX_PLY - 1)];
+                let mut red = (0.80 + 0.35 * l * d) as i32;
+                if is_quiet && best_ord >= ordering::SCORE_KILLER {
                     red -= 1;
                 }
                 if pos.in_check() {
+                    // The move gives check: reduce less.
                     red -= 1;
                 }
                 r = red.clamp(0, new_depth - 1);
@@ -588,6 +658,12 @@ fn negamax(
         }
     }
 
+    if moves_searched == 0 {
+        // Every move was pruned away: report the static eval as a fail-low
+        // bound instead of the -INF sentinel (which would look like a mate
+        // score to the caller), and store nothing.
+        return static_eval;
+    }
     let bound = if best_score >= beta {
         BOUND_LOWER
     } else if best_score > alpha_orig {
@@ -605,7 +681,14 @@ fn negamax(
     best_score
 }
 
-fn quiescence(ctx: &mut Ctx, pos: &mut Position, mut alpha: i32, beta: i32, ply: usize) -> i32 {
+fn quiescence(
+    ctx: &mut Ctx,
+    pos: &mut Position,
+    mut alpha: i32,
+    beta: i32,
+    ply: usize,
+    in_check: bool,
+) -> i32 {
     ctx.nodes += 1;
     if ctx.should_stop() {
         return 0;
@@ -618,7 +701,6 @@ fn quiescence(ctx: &mut Ctx, pos: &mut Position, mut alpha: i32, beta: i32, ply:
         ctx.seldepth = ply;
     }
 
-    let in_check = pos.in_check();
     let stand = if in_check {
         -MATE_SCORE
     } else {
@@ -648,26 +730,34 @@ fn quiescence(ctx: &mut Ctx, pos: &mut Position, mut alpha: i32, beta: i32, ply:
 
     let n = list.len();
     let prev = ctx.move_path[ply];
-    let mut scores = [0i32; crate::board::movegen::MAX_MOVES];
-    for (j, s) in scores.iter_mut().enumerate().take(n) {
-        *s = ctx.orderer.score(pos, list.get(j), Move::NONE, ply, prev);
+    let counter = if prev.is_none() {
+        Move::NONE
+    } else {
+        ctx.orderer.counter[prev.from() as usize][prev.to() as usize]
+    };
+    let mut packed = [MaybeUninit::<u64>::uninit(); crate::board::movegen::MAX_MOVES];
+    for (j, mv) in list.iter().enumerate() {
+        packed[j].write(pack_move(ctx.orderer.score(pos, mv, Move::NONE, ply, counter), j, mv));
     }
 
     let mut searched = 0;
-    for _ in 0..n {
-        let mut best_i = usize::MAX;
-        let mut best_ord = i32::MIN;
-        for j in 0..n {
-            if scores[j] > best_ord {
-                best_ord = scores[j];
+    let mut idx = 0usize;
+    while idx < n {
+        let mut best_i = idx;
+        // SAFETY: entries [idx, n) were initialized above.
+        let mut best_val = unsafe { *packed[idx].assume_init_ref() };
+        for j in idx + 1..n {
+            let v = unsafe { *packed[j].assume_init_ref() };
+            if v > best_val {
+                best_val = v;
                 best_i = j;
             }
         }
-        if best_i == usize::MAX {
-            break;
+        if best_i != idx {
+            packed.swap(idx, best_i);
         }
-        scores[best_i] = i32::MIN;
-        let mv = list.get(best_i);
+        idx += 1;
+        let mv = Move::from_raw(best_val as u16);
 
         if !in_check {
             // SEE pruning: skip captures that lose material by force.
@@ -684,7 +774,8 @@ fn quiescence(ctx: &mut Ctx, pos: &mut Position, mut alpha: i32, beta: i32, ply:
         ctx.move_path[ply + 1] = mv;
         ctx.eval.push(pos, mv);
         let undo = pos.make_move(mv);
-        let score = -quiescence(ctx, pos, -beta, -alpha, ply + 1);
+        let child_check = pos.in_check();
+        let score = -quiescence(ctx, pos, -beta, -alpha, ply + 1, child_check);
         pos.unmake_move(mv, undo);
         ctx.eval.pop();
         if ctx.aborted {
