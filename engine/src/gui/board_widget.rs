@@ -37,10 +37,30 @@ const TARGET_RING: egui::Color32 = egui::Color32::from_rgba_unmultiplied_const(3
 const FRAME_DARK: egui::Color32 = egui::Color32::from_rgb(78, 52, 34);
 /// Light bevel just inside the frame.
 const FRAME_LIGHT: egui::Color32 = egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 36);
-/// Arrow shaft for the current hint.
-const HINT_ARROW: egui::Color32 = egui::Color32::from_rgba_unmultiplied_const(82, 156, 255, 190);
+/// Faint lightening of the square under the pointer.
+const HOVER_TINT: egui::Color32 = egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 26);
+/// Hairline ring around the hovered square.
+const HOVER_RING: egui::Color32 = egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 80);
+/// Warm gold shaft for the hint arrow: dashed, so it stays distinct from the
+/// (solid) principal-variation arrows drawn underneath.
+const HINT_ARROW: egui::Color32 = egui::Color32::from_rgba_unmultiplied_const(255, 205, 90, 215);
 /// Arrow head for the current hint.
-const HINT_ARROW_HEAD: egui::Color32 = egui::Color32::from_rgba_unmultiplied_const(82, 156, 255, 220);
+const HINT_ARROW_HEAD: egui::Color32 = egui::Color32::from_rgba_unmultiplied_const(255, 216, 120, 245);
+/// Base colors for principal-variation arrows, cycled by rank (opaque here;
+/// the painter applies the per-arrow alpha).
+const PV_ARROW_COLORS: [egui::Color32; 6] = [
+    egui::Color32::from_rgb(96, 165, 250),  // #1 accent blue
+    egui::Color32::from_rgb(74, 222, 128),  // #2 green
+    egui::Color32::from_rgb(251, 146, 60),  // #3 orange
+    egui::Color32::from_rgb(192, 132, 252), // #4 purple
+    egui::Color32::from_rgb(248, 113, 113), // #5 red
+    egui::Color32::from_rgb(45, 212, 191),  // #6 teal
+];
+/// Shaft of the optional last-move arrow.
+const LAST_MOVE_ARROW: egui::Color32 = egui::Color32::from_rgba_unmultiplied_const(240, 240, 240, 130);
+/// Head of the optional last-move arrow.
+const LAST_MOVE_ARROW_HEAD: egui::Color32 =
+    egui::Color32::from_rgba_unmultiplied_const(240, 240, 240, 175);
 
 // ---------------------------------------------------------------------------
 // Public interface (shared contract, see docs/GUI.md)
@@ -55,6 +75,10 @@ pub struct BoardState {
     pub flipped: bool,
     /// Arrow to draw for the current hint, if any.
     pub hint_move: Option<(u8, u8)>,
+    /// Principal-variation arrows (analysis), drawn with per-index colors.
+    pub pv_arrows: Vec<(u8, u8)>,
+    /// Draw an arrow for the last move in addition to the square tint.
+    pub last_move_arrow: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +153,55 @@ pub fn square_at(board_rect: egui::Rect, pos: egui::Pos2, flipped: bool) -> Opti
 fn shade(color: egui::Color32, delta: i16) -> egui::Color32 {
     let adj = |c: u8| (c as i16 + delta).clamp(0, 255) as u8;
     egui::Color32::from_rgb(adj(color.r()), adj(color.g()), adj(color.b()))
+}
+
+/// `color` with its alpha replaced by `alpha`, keeping the RGB channels.
+fn with_alpha(color: egui::Color32, alpha: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// Color of the principal-variation arrow at `rank` (0-based). The palette
+/// wraps, so any number of PV lines still gets distinct leading colors.
+fn pv_arrow_color(rank: usize) -> egui::Color32 {
+    PV_ARROW_COLORS[rank % PV_ARROW_COLORS.len()]
+}
+
+/// Square under the pointer, if the pointer is over the board.
+fn hover_square(
+    board_rect: egui::Rect,
+    pointer: Option<egui::Pos2>,
+    flipped: bool,
+) -> Option<u8> {
+    pointer.and_then(|p| square_at(board_rect, p, flipped))
+}
+
+/// Splits the segment `start..end` into dashes of `dash` length separated by
+/// `gap`. The final dash is clipped to the segment.
+fn dash_segments(
+    start: egui::Pos2,
+    end: egui::Pos2,
+    dash: f32,
+    gap: f32,
+) -> Vec<[egui::Pos2; 2]> {
+    let delta = end - start;
+    let len = delta.length();
+    if !len.is_finite() || len <= 0.0 || !dash.is_finite() || dash <= 0.0 {
+        return Vec::new();
+    }
+    let dir = delta / len;
+    let period = dash + gap.max(0.0);
+    let mut segments = Vec::new();
+    let mut offset = 0.0;
+    while offset < len {
+        let a = offset;
+        let b = (offset + dash).min(len);
+        // Skip slivers that would render as dots.
+        if b - a > 0.5 {
+            segments.push([start + dir * a, start + dir * b]);
+        }
+        offset += period;
+    }
+    segments
 }
 
 /// How a legal target is marked.
@@ -243,9 +316,147 @@ fn arrow_geometry(
     ))
 }
 
+/// Look of one board arrow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ArrowStyle {
+    shaft: egui::Color32,
+    head: egui::Color32,
+    /// Shaft width as a fraction of the square side.
+    width: f32,
+    /// Draw the shaft dashed instead of solid.
+    dashed: bool,
+}
+
+/// Style for the `rank`-th principal-variation arrow (0-based).
+fn pv_arrow_style(rank: usize) -> ArrowStyle {
+    let base = pv_arrow_color(rank);
+    ArrowStyle {
+        shaft: with_alpha(base, 150),
+        head: with_alpha(base, 205),
+        width: 0.075,
+        dashed: false,
+    }
+}
+
+/// Paints one arrow between two screen positions. Returns false when the
+/// arrow would be degenerate.
+fn paint_arrow(
+    painter: &egui::Painter,
+    from: egui::Pos2,
+    to: egui::Pos2,
+    side: f32,
+    style: ArrowStyle,
+) -> bool {
+    let Some((start, shaft_end, head)) = arrow_geometry(from, to, side) else {
+        return false;
+    };
+    let stroke = egui::Stroke::new((side * style.width).max(2.0), style.shaft);
+    if style.dashed {
+        let dash = (side * 0.14).max(4.0);
+        let gap = (side * 0.10).max(3.0);
+        for [a, b] in dash_segments(start, shaft_end, dash, gap) {
+            painter.line_segment([a, b], stroke);
+        }
+    } else {
+        painter.line_segment([start, shaft_end], stroke);
+    }
+    painter.add(egui::Shape::convex_polygon(
+        head.to_vec(),
+        style.head,
+        egui::Stroke::NONE,
+    ));
+    true
+}
+
+/// Paints an arrow between two board squares, ignoring out-of-range or
+/// identical square pairs.
+fn paint_board_arrow(
+    painter: &egui::Painter,
+    board_rect: egui::Rect,
+    from: u8,
+    to: u8,
+    flipped: bool,
+    side: f32,
+    style: ArrowStyle,
+) -> bool {
+    if from >= 64 || to >= 64 || from == to {
+        return false;
+    }
+    let a = square_rect(board_rect, from, flipped).center();
+    let b = square_rect(board_rect, to, flipped).center();
+    paint_arrow(painter, a, b, side, style)
+}
+
 // ---------------------------------------------------------------------------
 // Painting
 // ---------------------------------------------------------------------------
+
+/// Adds a quad to `mesh` with one color per corner (top-left, top-right,
+/// bottom-right, bottom-left).
+fn gradient_quad(
+    mesh: &mut egui::Mesh,
+    corners: [egui::Pos2; 4],
+    colors: [egui::Color32; 4],
+) {
+    let base = mesh.vertices.len() as u32;
+    for (pos, color) in corners.into_iter().zip(colors) {
+        mesh.colored_vertex(pos, color);
+    }
+    mesh.add_triangle(base, base + 1, base + 2);
+    mesh.add_triangle(base, base + 2, base + 3);
+}
+
+/// Soft darkening toward the board edges: four transparent-to-dark strips in
+/// a single mesh. Cheap (eight triangles) and texture-free.
+fn paint_vignette(painter: &egui::Painter, rect: egui::Rect, side: f32) {
+    let width = (side * 0.55).max(1.0);
+    let outer = egui::Color32::from_rgba_unmultiplied(24, 14, 6, 55);
+    let inner = egui::Color32::TRANSPARENT;
+    let (l, r, t, b) = (rect.left(), rect.right(), rect.top(), rect.bottom());
+    let mut mesh = egui::Mesh::default();
+    // Top and bottom strips fade vertically; left and right fade horizontally.
+    gradient_quad(
+        &mut mesh,
+        [
+            egui::pos2(l, t),
+            egui::pos2(r, t),
+            egui::pos2(r, t + width),
+            egui::pos2(l, t + width),
+        ],
+        [outer, outer, inner, inner],
+    );
+    gradient_quad(
+        &mut mesh,
+        [
+            egui::pos2(l, b - width),
+            egui::pos2(r, b - width),
+            egui::pos2(r, b),
+            egui::pos2(l, b),
+        ],
+        [inner, inner, outer, outer],
+    );
+    gradient_quad(
+        &mut mesh,
+        [
+            egui::pos2(l, t),
+            egui::pos2(l + width, t),
+            egui::pos2(l + width, b),
+            egui::pos2(l, b),
+        ],
+        [outer, inner, inner, outer],
+    );
+    gradient_quad(
+        &mut mesh,
+        [
+            egui::pos2(r - width, t),
+            egui::pos2(r, t),
+            egui::pos2(r, b),
+            egui::pos2(r - width, b),
+        ],
+        [inner, outer, outer, inner],
+    );
+    painter.add(egui::Shape::mesh(mesh));
+}
 
 /// Paints one board square with a subtle vertical gradient.
 fn paint_square(painter: &egui::Painter, rect: egui::Rect, base: egui::Color32) {
@@ -276,6 +487,7 @@ fn paint_check_glow(painter: &egui::Painter, rect: egui::Rect, side: f32) {
 }
 
 /// Coordinate label with a faint shadow so it reads on both square colors.
+/// Positions are snapped to the pixel grid to keep the tiny text crisp.
 fn paint_coord(
     painter: &egui::Painter,
     pos: egui::Pos2,
@@ -284,12 +496,16 @@ fn paint_coord(
     font: &egui::FontId,
     color: egui::Color32,
 ) {
+    let pos = egui::pos2(
+        painter.round_to_pixel_center(pos.x),
+        painter.round_to_pixel_center(pos.y),
+    );
     painter.text(
-        pos + egui::vec2(0.5, 0.75),
+        pos + egui::vec2(1.0, 1.0),
         align,
         text,
         font.clone(),
-        egui::Color32::from_black_alpha(80),
+        egui::Color32::from_black_alpha(70),
     );
     painter.text(pos, align, text, font.clone(), color);
 }
@@ -309,7 +525,7 @@ pub fn show_board(
     let (board_rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     // Explicit, stable id: auto ids shift when the surrounding UI changes
     // (e.g. the move list growing), which silently loses clicks.
-    let id = egui::Id::new("pawnstorm_chessboard");
+    let id = egui::Id::unique("pawnstorm_chessboard");
     let response = ui.interact(board_rect, id, egui::Sense::click_and_drag());
     let painter = ui.painter_at(board_rect);
     let side = square_side(board_rect);
@@ -345,9 +561,7 @@ pub fn show_board(
     };
 
     // Hover feedback: grab over movable pieces, pointing hand over targets.
-    let hovered = response
-        .hover_pos()
-        .and_then(|p| square_at(board_rect, p, state.flipped));
+    let hovered = hover_square(board_rect, response.hover_pos(), state.flipped);
     ui.ctx()
         .set_cursor_icon(cursor_icon(response.dragged(), hovered, pos, state));
 
@@ -356,6 +570,17 @@ pub fn show_board(
         let rect = square_rect(board_rect, sq, state.flipped);
         let light = ((sq & 7) + (sq >> 3)) % 2 == 1;
         paint_square(&painter, rect, if light { LIGHT_SQUARE } else { DARK_SQUARE });
+
+        // Pointer feedback sits under the stronger highlights.
+        if hovered == Some(sq) && !dragging {
+            painter.rect_filled(rect, 0.0, HOVER_TINT);
+            painter.rect_stroke(
+                rect.shrink(1.0),
+                2.0,
+                egui::Stroke::new(1.0, HOVER_RING),
+                egui::StrokeKind::Inside,
+            );
+        }
 
         if let Some((from, to)) = state.last_move {
             if sq == from || sq == to {
@@ -391,7 +616,11 @@ pub fn show_board(
         // Coordinates along the left and bottom edges of the drawn board.
         let (col, row) = grid_coords(sq, state.flipped);
         let label_font = egui::FontId::proportional((side * 0.19).max(1.0));
-        let label_color = if light { DARK_SQUARE } else { LIGHT_SQUARE };
+        let label_color = if light {
+            shade(DARK_SQUARE, -22)
+        } else {
+            shade(LIGHT_SQUARE, 10)
+        };
         if row == 7 {
             paint_coord(
                 &painter,
@@ -414,6 +643,10 @@ pub fn show_board(
         }
     }
 
+    // Soft vignette toward the edges, then the check glow on top of it.
+    let board_area = egui::Rect::from_min_size(board_rect.min, egui::vec2(side * 8.0, side * 8.0));
+    paint_vignette(&painter, board_area, side);
+
     // Glow after the squares so neighbouring squares do not paint over it.
     if let Some(sq) = state.check_square {
         if sq < 64 {
@@ -422,7 +655,6 @@ pub fn show_board(
     }
 
     // Crisp frame: dark wood with a light inner bevel.
-    let board_area = egui::Rect::from_min_size(board_rect.min, egui::vec2(side * 8.0, side * 8.0));
     let frame_width = (side * 0.045).clamp(2.0, 4.0);
     painter.rect_stroke(
         board_area,
@@ -467,23 +699,52 @@ pub fn show_board(
         }
     }
 
-    // -- hint arrow (on top of pieces) --------------------------------------
-    if let Some((from, to)) = state.hint_move {
-        if from < 64 && to < 64 {
-            let a = square_rect(board_rect, from, state.flipped).center();
-            let b = square_rect(board_rect, to, state.flipped).center();
-            if let Some((start, shaft_end, head)) = arrow_geometry(a, b, side) {
-                painter.line_segment(
-                    [start, shaft_end],
-                    egui::Stroke::new((side * 0.09).max(2.0), HINT_ARROW),
-                );
-                painter.add(egui::Shape::convex_polygon(
-                    head.to_vec(),
-                    HINT_ARROW_HEAD,
-                    egui::Stroke::NONE,
-                ));
-            }
+    // -- arrows (on top of pieces) ------------------------------------------
+    // Last move first (subtle), then every PV line, then the hint on top.
+    if state.last_move_arrow {
+        if let Some((from, to)) = state.last_move {
+            paint_board_arrow(
+                &painter,
+                board_rect,
+                from,
+                to,
+                state.flipped,
+                side,
+                ArrowStyle {
+                    shaft: LAST_MOVE_ARROW,
+                    head: LAST_MOVE_ARROW_HEAD,
+                    width: 0.055,
+                    dashed: true,
+                },
+            );
         }
+    }
+    for (rank, &(from, to)) in state.pv_arrows.iter().enumerate() {
+        paint_board_arrow(
+            &painter,
+            board_rect,
+            from,
+            to,
+            state.flipped,
+            side,
+            pv_arrow_style(rank),
+        );
+    }
+    if let Some((from, to)) = state.hint_move {
+        paint_board_arrow(
+            &painter,
+            board_rect,
+            from,
+            to,
+            state.flipped,
+            side,
+            ArrowStyle {
+                shaft: HINT_ARROW,
+                head: HINT_ARROW_HEAD,
+                width: 0.09,
+                dashed: true,
+            },
+        );
     }
 
     // -- dragged piece ghost ------------------------------------------------
@@ -877,5 +1138,127 @@ mod tests {
         assert_eq!((lighter.r(), lighter.g(), lighter.b()), (30, 140, 255));
         let darker = shade(base, -20);
         assert_eq!((darker.r(), darker.g(), darker.b()), (0, 100, 230));
+    }
+
+    #[test]
+    fn with_alpha_keeps_rgb_and_replaces_alpha() {
+        let c = with_alpha(egui::Color32::from_rgb(10, 20, 30), 128);
+        assert_eq!(c, egui::Color32::from_rgba_unmultiplied(10, 20, 30, 128));
+        assert_eq!(with_alpha(c, 255).a(), 255);
+    }
+
+    #[test]
+    fn pv_arrow_colors_are_distinct_per_rank() {
+        // #1 blue, #2 green, #3 orange, as documented on the palette.
+        let [r, g, b, _] = pv_arrow_color(0).to_srgba_unmultiplied();
+        assert!(b > r && b > g, "rank 1 should be blue");
+        let [r, g, b, _] = pv_arrow_color(1).to_srgba_unmultiplied();
+        assert!(g > r && g > b, "rank 2 should be green");
+        let [r, g, b, _] = pv_arrow_color(2).to_srgba_unmultiplied();
+        assert!(r > g && g > b, "rank 3 should be orange");
+        for rank in 0..3 {
+            for other in rank + 1..3 {
+                assert_ne!(pv_arrow_color(rank), pv_arrow_color(other));
+            }
+        }
+    }
+
+    #[test]
+    fn pv_arrow_colors_cycle_after_the_palette() {
+        for rank in 0..PV_ARROW_COLORS.len() {
+            assert_eq!(pv_arrow_color(rank), pv_arrow_color(rank + PV_ARROW_COLORS.len()));
+            assert_eq!(
+                pv_arrow_style(rank).shaft,
+                pv_arrow_style(rank + PV_ARROW_COLORS.len()).shaft
+            );
+        }
+        // Arrow styles stay translucent so the pieces below remain visible.
+        for rank in 0..8 {
+            let style = pv_arrow_style(rank);
+            assert!(style.shaft.a() < 255 && style.head.a() < 255);
+            assert!(!style.dashed);
+            assert!(style.width > 0.0);
+        }
+    }
+
+    #[test]
+    fn hover_square_tracks_pointer_and_orientation() {
+        let b = board();
+        // Every square roundtrips through its center in both orientations.
+        for flipped in [false, true] {
+            for sq in 0..64u8 {
+                let center = square_rect(b, sq, flipped).center();
+                assert_eq!(hover_square(b, Some(center), flipped), Some(sq));
+            }
+        }
+        // Off the board or no pointer: nothing hovered.
+        assert_eq!(hover_square(b, Some(egui::pos2(0.0, 0.0)), false), None);
+        assert_eq!(hover_square(b, None, false), None);
+    }
+
+    #[test]
+    fn dash_segments_cover_the_line_in_order() {
+        let start = egui::pos2(0.0, 0.0);
+        let end = egui::pos2(10.0, 0.0);
+        let dashes = dash_segments(start, end, 3.0, 2.0);
+        // 0..3 and 5..8 fit; the next dash would start at 10.
+        assert_eq!(dashes.len(), 2);
+        assert_pos_eq(dashes[0][0], start);
+        assert_pos_eq(dashes[0][1], egui::pos2(3.0, 0.0));
+        assert_pos_eq(dashes[1][0], egui::pos2(5.0, 0.0));
+        assert_pos_eq(dashes[1][1], egui::pos2(8.0, 0.0));
+
+        // The last dash is clipped instead of overshooting the segment.
+        let dashes = dash_segments(start, egui::pos2(12.0, 0.0), 3.0, 2.0);
+        assert_eq!(dashes.len(), 3);
+        assert_pos_eq(dashes[2][1], egui::pos2(12.0, 0.0));
+    }
+
+    #[test]
+    fn dash_segments_rejects_degenerate_input() {
+        let p = egui::pos2(5.0, 5.0);
+        assert!(dash_segments(p, p, 3.0, 2.0).is_empty());
+        assert!(dash_segments(p, egui::pos2(5.0, 9.0), 0.0, 2.0).is_empty());
+        assert!(dash_segments(p, egui::pos2(f32::NAN, 9.0), 3.0, 2.0).is_empty());
+        // Zero gap still produces dashes.
+        assert_eq!(dash_segments(p, egui::pos2(5.0, 11.0), 3.0, 0.0).len(), 2);
+    }
+
+    #[test]
+    fn gradient_quad_adds_two_triangles() {
+        let mut mesh = egui::Mesh::default();
+        let color = egui::Color32::from_rgb(1, 2, 3);
+        gradient_quad(
+            &mut mesh,
+            [
+                egui::pos2(0.0, 0.0),
+                egui::pos2(10.0, 0.0),
+                egui::pos2(10.0, 10.0),
+                egui::pos2(0.0, 10.0),
+            ],
+            [color; 4],
+        );
+        assert_eq!(mesh.vertices.len(), 4);
+        assert_eq!(mesh.indices.len(), 6);
+        assert!(mesh.vertices.iter().all(|v| v.color == color));
+    }
+
+    #[test]
+    fn board_arrows_ignore_degenerate_squares() {
+        let ctx = egui::Context::default();
+        let painter = egui::Painter::new(ctx, egui::LayerId::background(), board());
+        let style = ArrowStyle {
+            shaft: HINT_ARROW,
+            head: HINT_ARROW_HEAD,
+            width: 0.09,
+            dashed: true,
+        };
+        // Same square, out of range, and a real move.
+        assert!(!paint_board_arrow(&painter, board(), 12, 12, false, 50.0, style));
+        assert!(!paint_board_arrow(&painter, board(), 64, 12, false, 50.0, style));
+        assert!(!paint_board_arrow(&painter, board(), 12, u8::MAX, true, 50.0, style));
+        assert!(paint_board_arrow(&painter, board(), 12, 28, false, 50.0, style));
+        // A zero-size arrow has no geometry to draw.
+        assert!(!paint_board_arrow(&painter, board(), 12, 28, false, 0.0, style));
     }
 }

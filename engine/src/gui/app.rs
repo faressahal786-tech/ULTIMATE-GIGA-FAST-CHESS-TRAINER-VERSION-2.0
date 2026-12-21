@@ -10,17 +10,21 @@ use egui::{
     Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Stroke,
     TextStyle,
 };
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::board::{piece_color, Move, Position, BISHOP, KNIGHT, PAWN, QUEEN, ROOK};
+use crate::rng::Rng;
 
 use crate::gui::{
     board_widget::{show_board, BoardResponse, BoardState},
     engine_session::{EngineEvent, EngineSession},
     game::{Game, GameStatus, PlayerSide},
     pieces::PieceSet,
+    training::{TrainingController, TrainingStatus},
 };
 
-use crate::gui::settings::{Difficulty, Settings};
+use crate::gui::settings::{Difficulty, Settings, TimeControl};
 
 // ---------------------------------------------------------------------------
 // Palette
@@ -43,11 +47,12 @@ const WARN: Color32 = Color32::from_rgb(244, 128, 118);
 const EVAL_BAR_WIDTH: f32 = 20.0;
 
 /// Keys that can trigger a shortcut (see [`shortcut_for`]).
-const SHORTCUT_KEYS: [egui::Key; 7] = [
+const SHORTCUT_KEYS: [egui::Key; 8] = [
     egui::Key::N,
     egui::Key::U,
     egui::Key::H,
     egui::Key::F,
+    egui::Key::A,
     egui::Key::Escape,
     egui::Key::Questionmark,
     egui::Key::F1,
@@ -69,6 +74,208 @@ const SAN_READY: bool = true;
 
 /// The `game.rs` analysis helpers are implemented.
 const GAME_ANALYSIS_READY: bool = true;
+
+// Feature flags for `game.rs` / `training.rs` methods that were `todo!()`
+// stubs. The app (and its tests) must never call a stub, so every call sits
+// behind one of these flags. All three are implemented in this build.
+const PGN_IMPORT_READY: bool = true;
+const REDO_READY: bool = true;
+const TRAINING_READY: bool = true;
+
+/// How many principal variations analysis mode reports.
+const ANALYSIS_LINES: usize = 3;
+
+/// Height of the evaluation graph, in points.
+const EVAL_GRAPH_HEIGHT: f32 = 56.0;
+
+/// A MultiPV line found by analysis mode.
+#[derive(Clone, Debug, PartialEq)]
+struct AnalysisLine {
+    /// Score in centipawns from White's point of view.
+    white_score: i32,
+    depth: u32,
+    pv: Vec<Move>,
+}
+
+/// Side-panel tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum SideTab {
+    #[default]
+    Game,
+    Analysis,
+    Train,
+    Games,
+}
+
+impl SideTab {
+    const ALL: [(SideTab, &'static str); 4] = [
+        (SideTab::Game, "Game"),
+        (SideTab::Analysis, "Analysis"),
+        (SideTab::Train, "Train"),
+        (SideTab::Games, "Games"),
+    ];
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            SideTab::Game => "The board controls, clocks and move list",
+            SideTab::Analysis => "MultiPV analysis and the evaluation graph",
+            SideTab::Train => "Train the neural network on this machine",
+            SideTab::Games => "Import PGN games and load saved ones",
+        }
+    }
+}
+
+/// Two chess clocks, one per side, in seconds.
+#[derive(Clone, Debug)]
+struct ChessClock {
+    white: f64,
+    black: f64,
+    increment: f64,
+    enabled: bool,
+}
+
+impl ChessClock {
+    fn new(control: TimeControl) -> ChessClock {
+        let base = control.initial_secs().unwrap_or(0.0);
+        ChessClock {
+            white: base,
+            black: base,
+            increment: control.increment_secs(),
+            enabled: control.initial_secs().is_some(),
+        }
+    }
+
+    fn reset(&mut self, control: TimeControl) {
+        *self = ChessClock::new(control);
+    }
+
+    fn seconds(&self, side: usize) -> f64 {
+        if side == 0 {
+            self.white
+        } else {
+            self.black
+        }
+    }
+
+    fn set(&mut self, side: usize, value: f64) {
+        if side == 0 {
+            self.white = value;
+        } else {
+            self.black = value;
+        }
+    }
+
+    /// Takes `dt` seconds off `side`. Returns true when it flags exactly now.
+    fn tick(&mut self, side: usize, dt: f64) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let before = self.seconds(side);
+        let after = tick_clock_value(before, dt);
+        self.set(side, after);
+        before > 0.0 && after <= 0.0
+    }
+
+    /// Adds the increment after `side` played a move.
+    fn on_move(&mut self, side: usize) {
+        if !self.enabled {
+            return;
+        }
+        let after = clock_after_move(self.seconds(side), self.increment);
+        self.set(side, after);
+    }
+}
+
+/// Opening lines from `openings.txt`, as UCI move sequences from the start.
+#[derive(Clone, Debug, Default)]
+struct OpeningBook {
+    lines: Vec<Vec<Move>>,
+}
+
+impl OpeningBook {
+    /// Parses the book text: one line per opening, `#` starts a comment,
+    /// malformed lines are skipped.
+    fn parse(text: &str) -> OpeningBook {
+        let mut lines = Vec::new();
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let moves: Option<Vec<Move>> = line.split_whitespace().map(parse_uci_move).collect();
+            if let Some(moves) = moves {
+                if !moves.is_empty() {
+                    lines.push(moves);
+                }
+            }
+        }
+        OpeningBook { lines }
+    }
+
+    /// Reads a book file; a missing or unreadable file is an empty book.
+    fn load(path: &Path) -> OpeningBook {
+        match std::fs::read_to_string(path) {
+            Ok(text) => OpeningBook::parse(&text),
+            Err(_) => OpeningBook::default(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// Every distinct book continuation that follows exactly `history`.
+    fn continuations(&self, history: &[Move]) -> Vec<Move> {
+        let mut out = Vec::new();
+        for line in &self.lines {
+            if line.len() > history.len() && line[..history.len()] == *history {
+                let mv = line[history.len()];
+                if !out.contains(&mv) {
+                    out.push(mv);
+                }
+            }
+        }
+        out
+    }
+
+    /// A random continuation for `history`, if the book knows one.
+    fn random_continuation(&self, history: &[Move], rng: &mut Rng) -> Option<Move> {
+        let options = self.continuations(history);
+        if options.is_empty() {
+            return None;
+        }
+        Some(options[rng.below(options.len() as u32) as usize])
+    }
+}
+
+/// Parses a UCI move like `e2e4` or `a7a8q`.
+fn parse_uci_move(text: &str) -> Option<Move> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 4 || bytes.len() > 5 {
+        return None;
+    }
+    let square = |file: u8, rank: u8| -> Option<u8> {
+        if !(b'a'..=b'h').contains(&file) || !(b'1'..=b'8').contains(&rank) {
+            return None;
+        }
+        Some((rank - b'1') * 8 + (file - b'a'))
+    };
+    let from = square(bytes[0], bytes[1])?;
+    let to = square(bytes[2], bytes[3])?;
+    let promo = match bytes.get(4) {
+        None => 0,
+        Some(b'n') => KNIGHT as u8,
+        Some(b'b') => BISHOP as u8,
+        Some(b'r') => ROOK as u8,
+        Some(b'q') => QUEEN as u8,
+        Some(_) => return None,
+    };
+    Some(if promo == 0 {
+        Move::new(from, to)
+    } else {
+        Move::with_promo(from, to, promo)
+    })
+}
 
 // ---------------------------------------------------------------------------
 // App
@@ -94,6 +301,9 @@ pub struct ChessApp {
     /// Selected strength preset and its custom slider value.
     difficulty: Difficulty,
     custom_depth: u32,
+    /// Clock preset, the running clocks and the winner after a flag.
+    time_control: TimeControl,
+    clocks: ChessClock,
 
     /// Text currently typed into the NNUE weights path field.
     weights_input: String,
@@ -119,8 +329,48 @@ pub struct ChessApp {
     promotion: Option<PromotionPrompt>,
     /// Winner color when the player resigned (the game then counts as lost).
     resigned: Option<usize>,
+    /// Winner color when a clock ran out.
+    flagged: Option<usize>,
     /// Short "FEN copied" / "PGN copied" feedback under the copy buttons.
     copied: Option<String>,
+
+    /// Which side-panel tab is open.
+    side_tab: SideTab,
+    /// Analysis mode: continuous MultiPV search of the current position.
+    analysis_on: bool,
+    analysis_lines: Vec<AnalysisLine>,
+    /// Best moves already covered by `analysis_lines`; excluded from the next
+    /// root move set so each search returns the next-best line.
+    analysis_excluded: Vec<Move>,
+    /// Position key the analysis belongs to (stale lines are dropped).
+    analysis_key: Option<u64>,
+    /// Search depth for analysis lines.
+    analysis_depth: u32,
+    /// A search started by analysis mode is in flight.
+    analysis_pending: bool,
+    /// Nothing more to search (mate, no legal moves, or a repeated line).
+    analysis_finished: bool,
+    /// Engine score after every move, from White's point of view. Index 0 is
+    /// the starting position.
+    evals: Vec<i32>,
+    /// Opening book: on/off, the parsed lines and the RNG picking among them.
+    book_on: bool,
+    book: OpeningBook,
+    book_rng: Rng,
+    /// PGN paste modal.
+    show_import: bool,
+    pgn_input: String,
+    pgn_error: Option<String>,
+    /// `*.pgn` file names under `<project>/games`, newest first.
+    saved_games: Vec<String>,
+    /// The finished game of this session was already written to disk.
+    saved_result: bool,
+    /// Embedded training controls and their latest metrics.
+    training: TrainingController,
+    training_status: TrainingStatus,
+    training_run_dir: String,
+    training_generations: u32,
+    training_error: Option<String>,
 }
 
 impl ChessApp {
@@ -188,7 +438,7 @@ impl ChessApp {
         }
         let mut board_state = BoardState::default();
         board_state.flipped = game.flipped();
-        ChessApp {
+        let mut app = ChessApp {
             game,
             engine,
             pieces,
@@ -197,6 +447,8 @@ impl ChessApp {
             weights: settings.weights.clone(),
             difficulty: settings.difficulty,
             custom_depth: settings.custom_depth.clamp(1, 12),
+            time_control: settings.time_control,
+            clocks: ChessClock::new(settings.time_control),
             weights_input: settings.weights.clone().unwrap_or_default(),
             side_choice: settings.player_side,
             player_side: settings.player_side,
@@ -209,9 +461,34 @@ impl ChessApp {
             show_help: false,
             promotion: None,
             resigned: None,
+            flagged: None,
             copied: None,
+            side_tab: SideTab::Game,
+            analysis_on: false,
+            analysis_lines: Vec::new(),
+            analysis_excluded: Vec::new(),
+            analysis_key: None,
+            analysis_depth: 8,
+            analysis_pending: false,
+            analysis_finished: false,
+            evals: vec![0],
+            book_on: settings.book,
+            book: OpeningBook::load(&project_root().join("openings.txt")),
+            book_rng: Rng::new(time_seed()),
+            show_import: false,
+            pgn_input: String::new(),
+            pgn_error: None,
+            saved_games: Vec::new(),
+            saved_result: false,
+            training: TrainingController::new(),
+            training_status: TrainingStatus::default(),
+            training_run_dir: "runs/pawnstorm".to_owned(),
+            training_generations: 10,
+            training_error: None,
             settings,
-        }
+        };
+        app.saved_games = list_saved_games(&games_dir());
+        app
     }
 
     // -- small state queries ----------------------------------------------
@@ -230,7 +507,9 @@ impl ChessApp {
     }
 
     fn is_game_over(&self) -> bool {
-        self.resigned.is_some() || !matches!(self.game.status(), GameStatus::Ongoing)
+        self.resigned.is_some()
+            || self.flagged.is_some()
+            || !matches!(self.game.status(), GameStatus::Ongoing)
     }
 
     fn can_hint(&self) -> bool {
@@ -238,20 +517,30 @@ impl ChessApp {
             && self.game.player_turn()
             && !self.engine.is_searching()
             && self.resigned.is_none()
+            && self.flagged.is_none()
             && self.promotion.is_none()
     }
 
     fn any_modal(&self) -> bool {
-        self.show_onboarding || self.show_help || self.promotion.is_some()
+        self.show_onboarding
+            || self.show_help
+            || self.show_import
+            || self.promotion.is_some()
     }
 
     /// One-line description of what the player should do or expect next.
     fn guidance(&self) -> Guidance {
+        // A flag is the one ending `guidance_for` does not know about.
+        if let Some(winner) = self.flagged {
+            return Guidance::Flagged {
+                player_won: winner == self.player_color(),
+            };
+        }
         guidance_for(
             &self.game.status(),
             self.game.player_turn(),
             self.game.position().in_check(),
-            self.engine.is_searching() && !self.hint_pending,
+            self.engine.is_searching() && !self.hint_pending && !self.analysis_pending,
             self.hint_pending,
             self.player_color() == 0,
             self.resigned.is_some(),
@@ -266,6 +555,8 @@ impl ChessApp {
         self.settings.player_side = self.player_side;
         self.settings.help_seen = self.help_seen;
         self.settings.flipped = self.game.flipped();
+        self.settings.time_control = self.time_control;
+        self.settings.book = self.book_on;
         // A settings file that cannot be written must not break the game.
         let _ = self.settings.save();
     }
@@ -296,24 +587,30 @@ impl ChessApp {
                     self.engine_error = Some(err);
                     self.search_key = None;
                     self.hint_pending = false;
+                    self.analysis_pending = false;
                 }
             }
         }
 
         self.maybe_engine_move();
+        self.analysis_step();
+        self.tick_clock(ctx);
+        self.maybe_autosave();
 
-        if self.engine.is_searching() {
+        if self.engine.is_searching() || self.clocks_running() {
             ctx.request_repaint();
         }
     }
 
-    /// If the engine is to move, start a search (unless one is already running).
+    /// If the engine is to move, play a book move or start a search (unless a
+    /// search is already running).
     fn maybe_engine_move(&mut self) {
         if self.search_key.is_some()
             || self.hint_pending
             || self.engine.is_searching()
             || self.engine_error.is_some()
             || self.resigned.is_some()
+            || self.flagged.is_some()
             || self.promotion.is_some()
         {
             return;
@@ -321,7 +618,36 @@ impl ChessApp {
         if !matches!(self.game.status(), GameStatus::Ongoing) || self.game.player_turn() {
             return;
         }
+        if self.book_on {
+            if let Some(mv) = self.book_move() {
+                self.play_engine_move(mv);
+                return;
+            }
+        }
         self.start_search(false);
+    }
+
+    /// A random opening-book continuation for the moves played so far, kept
+    /// only when it is legal in the current position.
+    fn book_move(&mut self) -> Option<Move> {
+        let history: Vec<Move> = self.game.history().iter().map(|(_, mv)| *mv).collect();
+        let mv = self.book.random_continuation(&history, &mut self.book_rng)?;
+        self.game.legal_moves().contains(&mv).then_some(mv)
+    }
+
+    /// Plays a move for the engine (a book reply, not a search result).
+    fn play_engine_move(&mut self, mv: Move) {
+        if !matches!(self.game.status(), GameStatus::Ongoing) {
+            return;
+        }
+        let mover = self.game.position().side_to_move();
+        let eval = self.best_known_white_eval();
+        self.game.push_move(mv);
+        self.evals.push(eval);
+        self.clocks.on_move(mover);
+        self.hint = None;
+        self.board_state.hint_move = None;
+        self.sync_board();
     }
 
     fn start_search(&mut self, hint: bool) {
@@ -336,6 +662,8 @@ impl ChessApp {
         if hint {
             self.hint = None;
         }
+        // A hint/search takes over from analysis; analysis restarts later.
+        self.analysis_pending = false;
         self.engine
             .search(self.game.position().clone(), self.depth());
     }
@@ -347,13 +675,29 @@ impl ChessApp {
         }
         self.search_key = None;
         self.hint_pending = false;
+        self.analysis_pending = false;
         self.last_info = None;
     }
 
     fn on_best_move(&mut self, mv: Move) {
         let expected = self.search_key.take();
+        let info = self.last_info.take();
+
+        // An analysis search ended: remember the line, not a game move.
+        if std::mem::take(&mut self.analysis_pending) {
+            if expected == Some(self.game.position().key) {
+                match info {
+                    Some(EngineEvent::Info { depth, score, pv, .. }) => {
+                        self.push_analysis_line(depth, score, pv, mv)
+                    }
+                    _ if !mv.is_none() => self.push_analysis_line(0, 0, vec![mv], mv),
+                    _ => self.analysis_finished = true,
+                }
+            }
+            return;
+        }
+
         let was_hint = std::mem::take(&mut self.hint_pending);
-        self.last_info = None;
 
         // The position changed while the engine was thinking: drop the answer.
         if mv.is_none() || expected != Some(self.game.position().key) {
@@ -365,11 +709,169 @@ impl ChessApp {
             return;
         }
         if matches!(self.game.status(), GameStatus::Ongoing) {
+            let mover = self.game.position().side_to_move();
+            let eval = match &info {
+                Some(EngineEvent::Info { score, .. }) => white_perspective(*score, mover),
+                _ => self.best_known_white_eval(),
+            };
             self.game.push_move(mv);
+            self.evals.push(eval);
+            self.clocks.on_move(mover);
             self.hint = None;
             self.board_state.hint_move = None;
             self.sync_board();
         }
+    }
+
+    // -- analysis mode (MultiPV over sequential searches) ------------------
+
+    /// Keeps analysis running: one search per PV line, each excluding the
+    /// moves already reported.
+    fn analysis_step(&mut self) {
+        if !self.analysis_on {
+            return;
+        }
+        let key = self.game.position().key;
+        if self.analysis_key != Some(key) {
+            self.reset_analysis(key);
+        }
+        if self.analysis_finished
+            || self.analysis_lines.len() >= ANALYSIS_LINES
+            || self.engine.is_searching()
+            || self.hint_pending
+            || self.resigned.is_some()
+            || self.flagged.is_some()
+            || self.promotion.is_some()
+            || !matches!(self.game.status(), GameStatus::Ongoing)
+            || !self.game.player_turn()
+        {
+            return;
+        }
+        let legal = self.game.legal_moves();
+        let Some(root) = next_root_moves(&legal, &self.analysis_excluded) else {
+            self.analysis_finished = true;
+            return;
+        };
+        self.last_info = None;
+        self.search_key = Some(key);
+        self.analysis_pending = true;
+        self.engine
+            .search_with_root(self.game.position().clone(), self.analysis_depth.clamp(1, 12), Some(root));
+    }
+
+    fn reset_analysis(&mut self, key: u64) {
+        self.analysis_lines.clear();
+        self.analysis_excluded.clear();
+        self.analysis_finished = false;
+        self.analysis_key = Some(key);
+        self.board_state.pv_arrows.clear();
+    }
+
+    /// Drops lines and arrows but keeps the Analysis toggle untouched.
+    fn reset_analysis_state(&mut self) {
+        self.analysis_pending = false;
+        self.analysis_lines.clear();
+        self.analysis_excluded.clear();
+        self.analysis_finished = false;
+        self.analysis_key = None;
+        self.board_state.pv_arrows.clear();
+    }
+
+    /// Turns analysis mode on or off, stopping its search when it goes off.
+    fn set_analysis(&mut self, on: bool) {
+        if self.analysis_on == on {
+            return;
+        }
+        self.analysis_on = on;
+        if on {
+            // Bring the lines into view: the toggle lives in several places.
+            self.side_tab = SideTab::Analysis;
+            self.analysis_key = None;
+            return;
+        }
+        if self.analysis_pending {
+            if self.engine.is_searching() {
+                self.engine.stop();
+            }
+            // The late BestMove must not be mistaken for a game move.
+            self.search_key = None;
+            self.last_info = None;
+        }
+        self.reset_analysis_state();
+    }
+
+    /// Stores a finished MultiPV line and excludes its first move.
+    fn push_analysis_line(&mut self, depth: u32, score: i32, pv: Vec<Move>, fallback: Move) {
+        let side = self.game.position().side_to_move();
+        let first = pv.first().copied().unwrap_or(fallback);
+        if first.is_none() {
+            self.analysis_finished = true;
+            return;
+        }
+        if self.analysis_excluded.contains(&first) {
+            // The root restriction did not take effect; stop instead of
+            // searching the same line forever.
+            self.analysis_finished = true;
+            return;
+        }
+        self.analysis_excluded.push(first);
+        self.analysis_lines.push(AnalysisLine {
+            white_score: white_perspective(score, side),
+            depth,
+            pv,
+        });
+        self.sync_pv_arrows();
+    }
+
+    fn sync_pv_arrows(&mut self) {
+        self.board_state.pv_arrows = pv_arrows(&self.analysis_lines);
+    }
+
+    // -- clocks ------------------------------------------------------------
+
+    fn clocks_running(&self) -> bool {
+        self.clocks.enabled
+            && !self.is_game_over()
+            && matches!(self.game.status(), GameStatus::Ongoing)
+    }
+
+    /// Counts the side-to-move clock down by the frame time and flags at 0.
+    fn tick_clock(&mut self, ctx: &egui::Context) {
+        if !self.clocks_running() {
+            return;
+        }
+        // Clamp so a stalled window cannot lose minutes in one frame.
+        let dt = ctx.input(|input| input.stable_dt).min(0.25) as f64;
+        let side = self.game.position().side_to_move();
+        if self.clocks.tick(side, dt) {
+            self.flagged = Some(1 - side);
+            self.cancel_search();
+            self.clear_selection();
+            self.hint = None;
+            self.board_state.hint_move = None;
+        }
+    }
+
+    // -- saving ------------------------------------------------------------
+
+    /// Writes a finished game to `<project>/games` once, as a PGN.
+    fn maybe_autosave(&mut self) {
+        if self.saved_result || !self.is_game_over() || self.game.history().is_empty() {
+            return;
+        }
+        self.saved_result = true;
+        let dir = games_dir();
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let path = unique_game_path(&dir, epoch_secs());
+        if std::fs::write(path, self.pgn_text()).is_ok() {
+            self.refresh_saved_games();
+        }
+    }
+
+    fn refresh_saved_games(&mut self) {
+        self.saved_games = list_saved_games(&games_dir());
     }
 
     // -- board state -------------------------------------------------------
@@ -423,6 +925,7 @@ impl ChessApp {
         if !matches!(self.game.status(), GameStatus::Ongoing)
             || !self.game.player_turn()
             || self.resigned.is_some()
+            || self.flagged.is_some()
         {
             return;
         }
@@ -450,6 +953,7 @@ impl ChessApp {
         if !matches!(self.game.status(), GameStatus::Ongoing)
             || !self.game.player_turn()
             || self.resigned.is_some()
+            || self.flagged.is_some()
         {
             return;
         }
@@ -489,7 +993,11 @@ impl ChessApp {
 
     /// Plays a legal move for the player and hands the turn to the engine.
     fn play_move(&mut self, mv: Move) {
+        let mover = self.game.position().side_to_move();
+        let eval = self.best_known_white_eval();
         self.game.push_move(mv);
+        self.evals.push(eval);
+        self.clocks.on_move(mover);
         self.hint = None;
         self.cancel_search();
         self.board_state.last_move = Some((mv.from(), mv.to()));
@@ -505,10 +1013,15 @@ impl ChessApp {
         self.side_choice = side;
         self.hint = None;
         self.resigned = None;
+        self.flagged = None;
         self.promotion = None;
         self.engine_error = None;
         self.clear_selection();
         self.board_state.hint_move = None;
+        self.evals = vec![0];
+        self.clocks.reset(self.time_control);
+        self.saved_result = false;
+        self.reset_analysis_state();
         self.sync_board();
         self.persist();
         self.maybe_engine_move();
@@ -519,12 +1032,37 @@ impl ChessApp {
         self.game.undo_to_player();
         self.hint = None;
         self.resigned = None;
+        self.flagged = None;
         self.promotion = None;
         self.engine_error = None;
         self.clear_selection();
         self.board_state.hint_move = None;
+        // One evaluation per position: keep the entries that still have a
+        // position, drop the rest.
+        self.evals.truncate(self.game.history().len() + 1);
+        self.saved_result = false;
+        self.reset_analysis_state();
         self.sync_board();
         self.maybe_engine_move();
+    }
+
+    /// Redoes the last undone move (only once `game.rs` implements it).
+    fn redo(&mut self) {
+        if !REDO_READY {
+            return;
+        }
+        self.cancel_search();
+        if self.game.redo() {
+            // Keep one evaluation per move, like a played move.
+            let eval = self.best_known_white_eval();
+            self.evals.push(eval);
+            self.sync_board();
+            self.maybe_engine_move();
+        }
+    }
+
+    fn can_redo(&self) -> bool {
+        REDO_READY && self.game.can_redo()
     }
 
     fn flip(&mut self) {
@@ -566,6 +1104,11 @@ impl ChessApp {
         if self.any_modal() || ctx.text_edit_focused() {
             return;
         }
+        // Ctrl+Y redo needs a modifier, so it is handled apart from the
+        // single-key shortcuts.
+        if ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::Y)) {
+            self.redo();
+        }
         let pressed: Vec<Shortcut> = ctx.input(|input| {
             SHORTCUT_KEYS
                 .iter()
@@ -588,6 +1131,7 @@ impl ChessApp {
                     }
                 }
                 Shortcut::Flip => self.flip(),
+                Shortcut::Analyze => self.set_analysis(!self.analysis_on),
                 Shortcut::Escape => self.clear_selection(),
                 Shortcut::Help => self.show_help = true,
             }
@@ -784,21 +1328,41 @@ impl ChessApp {
                 .color(MUTED),
         );
 
-        self.status_section(ui);
-        self.engine_section(ui);
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            for (tab, label) in SideTab::ALL {
+                if ui
+                    .selectable_label(self.side_tab == tab, label)
+                    .on_hover_text(tab.tooltip())
+                    .clicked()
+                {
+                    self.side_tab = tab;
+                }
+            }
+        });
+        ui.separator();
 
-        // Reserve the controls at the bottom; the move list fills the rest.
-        egui::Panel::bottom("controls_panel")
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(Frame::NONE)
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.separator();
-                self.controls(ui);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| match self.side_tab {
+                SideTab::Game => {
+                    self.status_section(ui);
+                    self.engine_section(ui);
+                    self.moves_section(ui);
+                    ui.separator();
+                    self.controls(ui);
+                }
+                SideTab::Analysis => {
+                    self.analysis_section(ui);
+                    self.eval_section(ui);
+                    self.engine_section(ui);
+                }
+                SideTab::Train => self.training_section(ui),
+                SideTab::Games => {
+                    self.past_games_section(ui);
+                    self.moves_section(ui);
+                }
             });
-
-        self.moves_section(ui);
     }
 
     fn status_section(&self, ui: &mut egui::Ui) {
@@ -895,14 +1459,14 @@ impl ChessApp {
                     _ if self.engine.is_searching() || self.hint_pending => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(
-                                RichText::new(if self.hint_pending {
-                                    "looking for a hint..."
-                                } else {
-                                    "engine thinking..."
-                                })
-                                .color(MUTED),
-                            );
+                            let label = if self.hint_pending {
+                                "looking for a hint..."
+                            } else if self.analysis_pending {
+                                "analyzing..."
+                            } else {
+                                "engine thinking..."
+                            };
+                            ui.label(RichText::new(label).color(MUTED));
                         });
                     }
                     _ => {
@@ -922,12 +1486,325 @@ impl ChessApp {
             });
     }
 
+    fn analysis_section(&mut self, ui: &mut egui::Ui) {
+        section_header(ui, "Analysis");
+        Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let label = if self.analysis_on {
+                        "Analyze: on"
+                    } else {
+                        "Analyze"
+                    };
+                    if ui
+                        .selectable_label(self.analysis_on, label)
+                        .on_hover_text(
+                            "Continuously search the position and show up to 3 lines (A)",
+                        )
+                        .clicked()
+                    {
+                        self.set_analysis(!self.analysis_on);
+                    }
+                    if self.analysis_pending {
+                        ui.spinner();
+                    }
+                });
+                if self.analysis_on {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Depth").small().color(MUTED));
+                        let response =
+                            ui.add(egui::Slider::new(&mut self.analysis_depth, 1..=12));
+                        if response.changed() {
+                            self.reset_analysis_state();
+                        }
+                        response.on_hover_text("How deeply each analysis line is searched");
+                    });
+                }
+                if !self.analysis_on {
+                    ui.label(
+                        RichText::new(
+                            "Turn analysis on to see the engine's top 3 lines with scores.",
+                        )
+                        .small()
+                        .color(MUTED),
+                    );
+                    return;
+                }
+                if self.analysis_lines.is_empty() {
+                    ui.label(RichText::new("searching...").color(MUTED));
+                    return;
+                }
+                let lines = self.analysis_lines.clone();
+                for (index, line) in lines.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{}.", index + 1))
+                                .monospace()
+                                .color(MUTED),
+                        );
+                        ui.label(
+                            RichText::new(format_score(line.white_score))
+                                .monospace()
+                                .strong()
+                                .color(score_color(line.white_score)),
+                        );
+                        ui.label(
+                            RichText::new(format!("depth {}", line.depth))
+                                .small()
+                                .color(MUTED),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(pv_text(&line.pv))
+                            .monospace()
+                            .small()
+                            .color(TEXT),
+                    );
+                }
+                ui.label(
+                    RichText::new("The first move of each line is drawn on the board.")
+                        .small()
+                        .color(MUTED),
+                );
+            });
+    }
+
+    fn eval_section(&mut self, ui: &mut egui::Ui) {
+        section_header(ui, "Evaluation graph");
+        Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.eval_graph(ui);
+            });
+    }
+
+    /// Small line chart of the engine score after every move.
+    fn eval_graph(&self, ui: &mut egui::Ui) {
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(60.0), EVAL_GRAPH_HEIGHT),
+            egui::Sense::hover(),
+        );
+        let last = self.evals.last().copied().unwrap_or(0);
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(22, 22, 28));
+            painter.line_segment(
+                [
+                    egui::pos2(rect.left(), rect.center().y),
+                    egui::pos2(rect.right(), rect.center().y),
+                ],
+                Stroke::new(1.0, Color32::from_rgb(70, 70, 82)),
+            );
+            let points = eval_graph_points(&self.evals, rect.shrink2(egui::vec2(2.0, 2.0)));
+            if let Some(last_point) = points.last().copied() {
+                if points.len() >= 2 {
+                    painter.add(egui::Shape::line(points, Stroke::new(1.6, ACCENT)));
+                }
+                painter.circle_filled(last_point, 2.6, ACCENT);
+            }
+        }
+        response.on_hover_text(format!(
+            "Engine score after every move, White's point of view ({} positions). Latest: {}",
+            self.evals.len(),
+            format_score(last),
+        ));
+    }
+
+    fn past_games_section(&mut self, ui: &mut egui::Ui) {
+        section_header(ui, "Past Games");
+        ui.horizontal(|ui| {
+            if ui
+                .button("Import PGN")
+                .on_hover_text("Paste a PGN game and load it")
+                .clicked()
+            {
+                self.show_import = true;
+                self.pgn_error = None;
+            }
+            if ui
+                .button("Refresh")
+                .on_hover_text("Re-read the games folder")
+                .clicked()
+            {
+                self.refresh_saved_games();
+            }
+        });
+        ui.label(
+            RichText::new(format!("Saved games: {}", games_dir().display()))
+                .small()
+                .color(MUTED),
+        );
+        if let Some(err) = &self.pgn_error {
+            ui.label(RichText::new(err).small().color(WARN));
+        }
+        if self.saved_games.is_empty() {
+            ui.label(
+                RichText::new("no saved games yet - finished games are saved here automatically")
+                    .italics()
+                    .small()
+                    .color(MUTED),
+            );
+            return;
+        }
+        let names = self.saved_games.clone();
+        for name in names.iter().take(12) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).monospace().small());
+                if ui
+                    .add_enabled(PGN_IMPORT_READY, egui::Button::new("Load"))
+                    .on_hover_text(if PGN_IMPORT_READY {
+                        "Load this game into the board"
+                    } else {
+                        "PGN import is not available yet"
+                    })
+                    .clicked()
+                {
+                    self.load_saved_game(name);
+                }
+            });
+        }
+    }
+
+    fn training_section(&mut self, ui: &mut egui::Ui) {
+        section_header(ui, "Training");
+        Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Training runs on your CPU - the GPU is never used.")
+                        .small()
+                        .color(GOOD),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Run dir").small().color(MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.training_run_dir)
+                            .hint_text("runs/pawnstorm")
+                            .desired_width((ui.available_width() - 8.0).max(80.0)),
+                    )
+                    .on_hover_text("Directory the trainer writes models and metrics to");
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Generations").small().color(MUTED));
+                    ui.add(egui::DragValue::new(&mut self.training_generations).range(1..=1000))
+                        .on_hover_text("How many self-play generations to train");
+                    if !TRAINING_READY {
+                        ui.label(RichText::new("(not available yet)").small().color(MUTED));
+                    }
+                });
+                if TRAINING_READY {
+                    let running = self.training.is_running();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(if running { "Stop" } else { "Start" })
+                            .on_hover_text(if running {
+                                "Stop the trainer"
+                            } else {
+                                "Start training in the background"
+                            })
+                            .clicked()
+                        {
+                            if running {
+                                self.training.stop();
+                            } else {
+                                let root = project_root();
+                                let run_dir = resolve_run_dir(&root, &self.training_run_dir);
+                                match self.training.start(
+                                    &root,
+                                    &run_dir,
+                                    self.training_generations,
+                                    None,
+                                    None,
+                                ) {
+                                    Ok(()) => self.training_error = None,
+                                    Err(err) => self.training_error = Some(err),
+                                }
+                            }
+                        }
+                        for (label, action, hint) in [
+                            ("Pause", "pause", "Ask the trainer to pause"),
+                            ("Resume", "resume", "Ask the trainer to resume"),
+                            ("Save", "save", "Ask the trainer to save a checkpoint"),
+                        ] {
+                            if ui.button(label).on_hover_text(hint).clicked() {
+                                if let Err(err) = self.training.control(action) {
+                                    self.training_error = Some(err);
+                                }
+                            }
+                        }
+                    });
+                    self.training_status = self.training.refresh();
+                    let status = self.training_status.clone();
+                    egui::Grid::new("training_metrics")
+                        .num_columns(2)
+                        .spacing([12.0, 3.0])
+                        .show(ui, |ui| {
+                            for (name, value) in [
+                                ("status", status.status),
+                                (
+                                    "iteration",
+                                    status
+                                        .iteration
+                                        .map(|v| v.to_string())
+                                        .unwrap_or_else(|| "-".to_owned()),
+                                ),
+                                (
+                                    "loss",
+                                    status
+                                        .loss
+                                        .map(|v| format!("{v:.4}"))
+                                        .unwrap_or_else(|| "-".to_owned()),
+                                ),
+                                (
+                                    "Elo",
+                                    status
+                                        .elo
+                                        .map(|v| format!("{v:.0}"))
+                                        .unwrap_or_else(|| "-".to_owned()),
+                                ),
+                                (
+                                    "games/s",
+                                    status
+                                        .games_per_sec
+                                        .map(|v| format!("{v:.1}"))
+                                        .unwrap_or_else(|| "-".to_owned()),
+                                ),
+                            ] {
+                                ui.label(RichText::new(name).small().color(MUTED));
+                                ui.monospace(value);
+                                ui.end_row();
+                            }
+                        });
+                } else {
+                    ui.label(
+                        RichText::new("Training controls are not available in this build yet.")
+                            .italics()
+                            .small()
+                            .color(MUTED),
+                    );
+                }
+                if let Some(err) = &self.training_error {
+                    ui.label(RichText::new(err).small().color(WARN));
+                }
+            });
+    }
+
     fn moves_section(&self, ui: &mut egui::Ui) {
         section_header(ui, "Moves");
         let history = self.game.history();
         let labels = self.history_labels();
         egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
+            .max_height(200.0)
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 if history.is_empty() {
@@ -962,12 +1839,89 @@ impl ChessApp {
             });
     }
 
+    /// The two clocks and the time-control preset.
+    fn clock_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            self.clock_chip(ui, "You", self.player_color());
+            self.clock_chip(ui, "Engine", 1 - self.player_color());
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Clock").small().color(MUTED));
+            let mut choice = self.time_control;
+            egui::ComboBox::from_id_salt("time_control_choice")
+                .selected_text(choice.label())
+                .width(92.0)
+                .show_ui(ui, |ui| {
+                    for preset in TimeControl::PRESETS {
+                        ui.selectable_value(&mut choice, preset, preset.label());
+                    }
+                })
+                .response
+                .on_hover_text("Time control; changing it restarts the clocks");
+            if choice != self.time_control {
+                self.time_control = choice;
+                self.clocks.reset(choice);
+                self.persist();
+            }
+        });
+    }
+
+    fn clock_chip(&self, ui: &mut egui::Ui, name: &str, side: usize) {
+        let active = matches!(self.game.status(), GameStatus::Ongoing)
+            && self.resigned.is_none()
+            && self.flagged.is_none()
+            && self.game.position().side_to_move() == side;
+        let seconds = self.clocks.seconds(side);
+        let text = if self.clocks.enabled {
+            format_clock(seconds)
+        } else {
+            "--:--".to_owned()
+        };
+        let color = if self.clocks.enabled && seconds < 20.0 {
+            WARN
+        } else if active {
+            ACCENT
+        } else {
+            TEXT
+        };
+        Frame::new()
+            .fill(if active {
+                BG_CARD
+            } else {
+                Color32::from_rgb(30, 30, 36)
+            })
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(name).small().color(MUTED));
+                    ui.label(
+                        RichText::new(text)
+                            .monospace()
+                            .strong()
+                            .size(16.0)
+                            .color(color),
+                    );
+                });
+            })
+            .response
+            .on_hover_text(if self.clocks.enabled {
+                format!("{name}: {:.1} seconds left", self.clocks.seconds(side))
+            } else {
+                "No clock - pick a time control below".to_owned()
+            });
+    }
+
     fn controls(&mut self, ui: &mut egui::Ui) {
         let can_undo = !self.game.history().is_empty();
+        let can_redo = self.can_redo();
         let can_hint = self.can_hint();
         let can_resign = !self.is_game_over();
         let mut persist = false;
         let mut start_new_game = false;
+
+        ui.add_space(4.0);
+        self.clock_row(ui);
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -977,6 +1931,17 @@ impl ChessApp {
                 .clicked()
             {
                 self.undo();
+            }
+            if ui
+                .add_enabled(can_redo, egui::Button::new("Redo"))
+                .on_hover_text(if REDO_READY {
+                    "Replay the last undone move (Ctrl+Y)"
+                } else {
+                    "Redo is not available yet"
+                })
+                .clicked()
+            {
+                self.redo();
             }
             if ui
                 .add_enabled(can_hint, egui::Button::new("Hint"))
@@ -993,6 +1958,39 @@ impl ChessApp {
                 self.flip();
             }
         });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let analyze = if self.analysis_on {
+                "Analyze: on"
+            } else {
+                "Analyze"
+            };
+            if ui
+                .selectable_label(self.analysis_on, analyze)
+                .on_hover_text("Continuously search this position and show 3 lines (A)")
+                .clicked()
+            {
+                self.set_analysis(!self.analysis_on);
+            }
+            if ui
+                .selectable_label(self.book_on, "Opening book")
+                .on_hover_text(
+                    "Play moves from openings.txt while the game follows a known opening",
+                )
+                .clicked()
+            {
+                self.book_on = !self.book_on;
+                persist = true;
+            }
+        });
+        if self.book_on && self.book.is_empty() {
+            ui.label(
+                RichText::new("openings.txt is missing or empty - no book moves to play")
+                    .small()
+                    .color(WARN),
+            );
+        }
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -1122,6 +2120,9 @@ impl ChessApp {
         if self.show_help {
             self.help_modal(ctx);
         }
+        if self.show_import {
+            self.import_modal(ctx);
+        }
         if self.promotion.is_some() {
             self.promotion_modal(ctx);
         }
@@ -1144,6 +2145,7 @@ impl ChessApp {
                 ui.add_space(12.0);
                 bullet(ui, "Click a piece, then a highlighted square to move.");
                 bullet(ui, "The engine replies automatically - a spinner shows while it thinks.");
+                bullet(ui, "Turn on Analyze for 3 engine lines, or use the Clocks, Opening book and Train tabs.");
                 bullet(ui, "Use the buttons on the right for hints, undo, difficulty and more.");
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -1245,6 +2247,136 @@ impl ChessApp {
         }
     }
 
+    /// Paste-a-PGN window (the import itself waits for `Game::from_pgn`).
+    fn import_modal(&mut self, ctx: &egui::Context) {
+        let mut import = false;
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("import_pgn_modal"))
+            .frame(modal_frame())
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.heading(RichText::new("Import PGN").color(ACCENT));
+                ui.label(
+                    RichText::new("Paste a game in PGN format (headers are optional).")
+                        .small()
+                        .color(MUTED),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.pgn_input)
+                        .desired_rows(10)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("1. e4 e5 2. Nf3 Nc6 3. Bb5 ..."),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let ready = PGN_IMPORT_READY && !self.pgn_input.trim().is_empty();
+                    if ui
+                        .add_enabled(ready, egui::Button::new("Import"))
+                        .on_hover_text(if PGN_IMPORT_READY {
+                            "Load the pasted game"
+                        } else {
+                            "PGN import is not available yet"
+                        })
+                        .clicked()
+                    {
+                        import = true;
+                    }
+                    if ui
+                        .button("Close")
+                        .on_hover_text("Close this window (Esc)")
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+                if !PGN_IMPORT_READY {
+                    ui.label(
+                        RichText::new("PGN import is not available in this build yet.")
+                            .italics()
+                            .small()
+                            .color(MUTED),
+                    );
+                }
+                if let Some(err) = &self.pgn_error {
+                    ui.label(RichText::new(err).small().color(WARN));
+                }
+            });
+        if import {
+            self.import_pgn();
+        }
+        if close || modal.should_close() {
+            self.show_import = false;
+        }
+    }
+
+    /// Loads the pasted PGN into the board (guarded until it is implemented).
+    fn import_pgn(&mut self) {
+        if !PGN_IMPORT_READY {
+            self.pgn_error = Some("PGN import is not available yet".to_owned());
+            return;
+        }
+        let text = self.pgn_input.trim();
+        if text.is_empty() {
+            self.pgn_error = Some("paste a PGN game first".to_owned());
+            return;
+        }
+        match Game::from_pgn(text) {
+            Ok(game) => {
+                self.adopt_game(game);
+                self.pgn_input.clear();
+                self.pgn_error = None;
+                self.show_import = false;
+            }
+            Err(err) => self.pgn_error = Some(err),
+        }
+    }
+
+    /// Loads a saved `games/*.pgn` file.
+    fn load_saved_game(&mut self, name: &str) {
+        if !PGN_IMPORT_READY {
+            return;
+        }
+        let path = games_dir().join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match Game::from_pgn(&text) {
+                Ok(game) => {
+                    self.adopt_game(game);
+                    self.pgn_error = None;
+                }
+                Err(err) => self.pgn_error = Some(err),
+            },
+            Err(err) => {
+                self.pgn_error = Some(format!("cannot read {}: {err}", path.display()));
+            }
+        }
+    }
+
+    /// Replaces the running game with an imported one.
+    fn adopt_game(&mut self, game: Game) {
+        self.cancel_search();
+        self.game = game;
+        // `Game::from_pgn` builds a White-perspective game, so the app's
+        // notion of the player side has to follow.
+        self.player_side = PlayerSide::White;
+        self.side_choice = PlayerSide::White;
+        self.hint = None;
+        self.resigned = None;
+        self.flagged = None;
+        self.promotion = None;
+        self.engine_error = None;
+        self.clear_selection();
+        self.board_state.hint_move = None;
+        self.evals = vec![0];
+        self.clocks.reset(self.time_control);
+        // Finished imports are already on disk; ongoing ones are saved when
+        // they end.
+        self.saved_result = self.is_game_over();
+        self.reset_analysis_state();
+        self.sync_board();
+        self.maybe_engine_move();
+    }
+
     // -- derived text ------------------------------------------------------
 
     /// Move list labels: SAN once the `game.rs` helper is implemented, UCI
@@ -1289,13 +2421,25 @@ impl ChessApp {
 
     /// Engine score in centipawns from White's point of view.
     fn white_eval(&self) -> Option<i32> {
-        match &self.last_info {
-            Some(EngineEvent::Info { score, .. }) => Some(white_perspective(
+        if let Some(EngineEvent::Info { score, .. }) = &self.last_info {
+            return Some(white_perspective(
                 *score,
                 self.game.position().side_to_move(),
-            )),
-            _ => None,
+            ));
         }
+        if self.analysis_key == Some(self.game.position().key) {
+            if let Some(line) = self.analysis_lines.first() {
+                return Some(line.white_score);
+            }
+        }
+        None
+    }
+
+    /// Best score the UI knows for the current position, White's view: the
+    /// running search, the first analysis line, or plain material.
+    fn best_known_white_eval(&self) -> i32 {
+        self.white_eval()
+            .unwrap_or_else(|| material_white_minus_black(self.game.position()))
     }
 
     /// PGN of the whole game (local fallback while `san.rs` is a stub).
@@ -1307,7 +2451,16 @@ impl ChessApp {
             .unwrap_or(*self.game.position());
         let moves: Vec<Move> = history.iter().map(|(_, mv)| *mv).collect();
         if GAME_ANALYSIS_READY {
-            return self.game.to_pgn();
+            let pgn = self.game.to_pgn();
+            // The final position alone does not know about resignations or
+            // flags, so patch the result tag in.
+            return match self.resigned.or(self.flagged) {
+                Some(winner) => pgn_with_result(
+                    pgn,
+                    result_string(&self.game.status(), Some(winner)),
+                ),
+                None => pgn,
+            };
         }
         if SAN_READY {
             return crate::san::moves_to_pgn(&start, &moves);
@@ -1406,6 +2559,7 @@ enum Shortcut {
     Undo,
     Hint,
     Flip,
+    Analyze,
     Escape,
     Help,
 }
@@ -1418,6 +2572,7 @@ fn shortcut_for(key: egui::Key) -> Option<Shortcut> {
         Key::U => Some(Shortcut::Undo),
         Key::H => Some(Shortcut::Hint),
         Key::F => Some(Shortcut::Flip),
+        Key::A => Some(Shortcut::Analyze),
         Key::Escape => Some(Shortcut::Escape),
         Key::Questionmark | Key::F1 => Some(Shortcut::Help),
         _ => None,
@@ -1440,6 +2595,8 @@ enum Guidance {
     Stalemate,
     Draw(String),
     ResignedLoss,
+    /// A clock ran out; `player_won` tells whose flag fell.
+    Flagged { player_won: bool },
 }
 
 impl Guidance {
@@ -1458,6 +2615,13 @@ impl Guidance {
             Guidance::Stalemate => "Draw by stalemate.".to_owned(),
             Guidance::Draw(reason) => format!("Draw by {reason}."),
             Guidance::ResignedLoss => "You resigned - the engine wins.".to_owned(),
+            Guidance::Flagged { player_won } => {
+                if *player_won {
+                    "The engine ran out of time - you win!".to_owned()
+                } else {
+                    "Your clock ran out - the engine wins.".to_owned()
+                }
+            }
         }
     }
 
@@ -1468,6 +2632,13 @@ impl Guidance {
             Guidance::CheckmateWin => GOOD,
             Guidance::CheckmateLoss | Guidance::ResignedLoss => WARN,
             Guidance::Stalemate | Guidance::Draw(_) => TEXT,
+            Guidance::Flagged { player_won } => {
+                if *player_won {
+                    GOOD
+                } else {
+                    WARN
+                }
+            }
         }
     }
 }
@@ -1513,6 +2684,64 @@ fn guidance_for(
 // ---------------------------------------------------------------------------
 // Analysis helpers (pure, unit-testable)
 // ---------------------------------------------------------------------------
+
+/// Root moves for the next MultiPV search: every legal move whose line has
+/// not been reported yet, in legal-move order. `None` when nothing is left.
+fn next_root_moves(legal: &[Move], excluded: &[Move]) -> Option<Vec<Move>> {
+    let remaining: Vec<Move> = legal
+        .iter()
+        .copied()
+        .filter(|mv| !excluded.contains(mv))
+        .collect();
+    if remaining.is_empty() {
+        None
+    } else {
+        Some(remaining)
+    }
+}
+
+/// Arrow for each analysis line: its first move.
+fn pv_arrows(lines: &[AnalysisLine]) -> Vec<(u8, u8)> {
+    lines
+        .iter()
+        .filter_map(|line| line.pv.first().map(|mv| (mv.from(), mv.to())))
+        .collect()
+}
+
+/// One clock tick: `remaining` seconds after `dt` seconds, never below zero.
+fn tick_clock_value(remaining: f64, dt: f64) -> f64 {
+    (remaining - dt.max(0.0)).max(0.0)
+}
+
+/// Clock value after a move: the increment is added to what is left.
+fn clock_after_move(remaining: f64, increment: f64) -> f64 {
+    (remaining + increment.max(0.0)).max(0.0)
+}
+
+/// Maps the evaluation history (centipawns, White's view) onto a rectangle,
+/// clamped to +/-6 pawns so one blunder does not flatten the whole graph.
+fn eval_graph_points(values: &[i32], rect: egui::Rect) -> Vec<egui::Pos2> {
+    if values.is_empty() {
+        return Vec::new();
+    }
+    const CLAMP_CP: f32 = 600.0;
+    let n = values.len();
+    let half_height = (rect.height() * 0.5 - 2.0).max(0.0);
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, &cp)| {
+            let x = if n <= 1 {
+                rect.center().x
+            } else {
+                rect.left() + rect.width() * index as f32 / (n - 1) as f32
+            };
+            let clamped = (cp as f32).clamp(-CLAMP_CP, CLAMP_CP);
+            let y = rect.center().y - clamped / CLAMP_CP * half_height;
+            egui::pos2(x, y)
+        })
+        .collect()
+}
 
 /// White's share (0..=1) of the evaluation bar for a score in centipawns from
 /// White's point of view, clamped to +/-5 pawns. `None` draws it even.
@@ -1661,6 +2890,124 @@ fn format_nodes(nodes: u64) -> String {
     }
 }
 
+/// `mm:ss` (minutes can pass 59 for long games), e.g. `3:04`.
+fn format_clock(seconds: f64) -> String {
+    let total = seconds.max(0.0).floor() as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+/// Principal variation as a compact move list.
+fn pv_text(pv: &[Move]) -> String {
+    if pv.is_empty() {
+        return "-".to_owned();
+    }
+    pv.iter()
+        .take(10)
+        .map(|mv| format!("{mv:?}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// ---------------------------------------------------------------------------
+// Files and paths
+// ---------------------------------------------------------------------------
+
+/// Project root: `PAWNSTORM_ROOT` if set, else the nearest ancestor of the
+/// current directory that holds `openings.txt` or `Cargo.toml`.
+fn project_root() -> PathBuf {
+    if let Some(root) = std::env::var_os("PAWNSTORM_ROOT") {
+        if !root.is_empty() {
+            return PathBuf::from(root);
+        }
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut dir = cwd.clone();
+    for _ in 0..6 {
+        if dir.join("openings.txt").is_file() || dir.join("Cargo.toml").is_file() {
+            return dir;
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    cwd
+}
+
+/// Where finished games are auto-saved and listed from.
+fn games_dir() -> PathBuf {
+    project_root().join("games")
+}
+
+/// A relative run directory is resolved against the project root.
+fn resolve_run_dir(root: &Path, run_dir: &str) -> PathBuf {
+    let path = PathBuf::from(run_dir.trim());
+    if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    }
+}
+
+/// Timestamped file name for an auto-saved game, e.g. `game-1766000000.pgn`.
+/// The epoch seconds sort chronologically as plain text.
+fn pgn_filename(epoch_secs: u64) -> String {
+    format!("game-{epoch_secs}.pgn")
+}
+
+/// `pgn_filename(secs)` in `dir`, with a counter when that name is taken.
+fn unique_game_path(dir: &Path, epoch_secs: u64) -> PathBuf {
+    let mut path = dir.join(pgn_filename(epoch_secs));
+    let mut counter = 1u32;
+    while path.exists() {
+        path = dir.join(format!("game-{epoch_secs}-{counter}.pgn"));
+        counter += 1;
+    }
+    path
+}
+
+/// The `*.pgn` files in `dir`, newest (highest timestamp) first.
+fn list_saved_games(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.to_ascii_lowercase().ends_with(".pgn"))
+        .collect();
+    names.sort();
+    names.reverse();
+    names
+}
+
+fn epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn time_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0x5EED_1234)
+}
+
+/// Rewrites the result tag and movetext terminator of a PGN.
+fn pgn_with_result(mut pgn: String, result: &str) -> String {
+    if let Some(head) = pgn.find("[Result \"") {
+        if let Some(end) = pgn[head..].find(']') {
+            pgn.replace_range(head..head + end + 1, &format!("[Result \"{result}\"]"));
+        }
+    }
+    let trimmed = pgn.trim_end().len();
+    if let Some(space) = pgn[..trimmed].rfind(char::is_whitespace) {
+        pgn.replace_range(space + 1..trimmed, result);
+    }
+    pgn
+}
+
 fn short_path(path: &str) -> String {
     std::path::Path::new(path)
         .file_name()
@@ -1737,7 +3084,9 @@ fn help_content(ui: &mut egui::Ui) {
             for (key, what) in [
                 ("N", "New game"),
                 ("U", "Undo your last move"),
+                ("Ctrl+Y", "Redo the last undone move"),
                 ("H", "Hint from the engine"),
+                ("A", "Toggle analysis (3 engine lines)"),
                 ("F", "Flip the board"),
                 ("Esc", "Clear selection / close this window"),
                 ("? or F1", "Open this help"),
@@ -1754,6 +3103,16 @@ fn help_content(ui: &mut egui::Ui) {
         "Beginner searches 2 plies, Normal 6, Expert 11. Custom lets you pick any \
          depth from 1 to 12. Deeper is stronger but slower.",
     );
+
+    ui.add_space(10.0);
+    ui.heading("More features");
+    bullet(ui, "Analysis tab: up to 3 engine lines (MultiPV) with scores, drawn on the board.");
+    bullet(ui, "Evaluation graph: the engine score after every move of the game.");
+    bullet(ui, "Clock: pick Unlimited, 3+2, 5+0 or 10+0 - the clocks count down and flag.");
+    bullet(ui, "Opening book: the engine follows openings.txt when the game matches a line.");
+    bullet(ui, "Games tab: import a PGN or load an auto-saved game from the games folder.");
+    bullet(ui, "Train tab: start and watch NNUE training - it runs on your CPU.");
+
     ui.add_space(4.0);
     ui.label(
         RichText::new(
@@ -1781,6 +3140,8 @@ impl ChessApp {
             weights: None,
             difficulty: Difficulty::Easy,
             custom_depth: 6,
+            time_control: TimeControl::Unlimited,
+            clocks: ChessClock::new(TimeControl::Unlimited),
             weights_input: String::new(),
             side_choice: PlayerSide::White,
             player_side: PlayerSide::White,
@@ -1794,7 +3155,30 @@ impl ChessApp {
             show_help: false,
             promotion: None,
             resigned: None,
+            flagged: None,
             copied: None,
+            side_tab: SideTab::Game,
+            analysis_on: false,
+            analysis_lines: Vec::new(),
+            analysis_excluded: Vec::new(),
+            analysis_key: None,
+            analysis_depth: 8,
+            analysis_pending: false,
+            analysis_finished: false,
+            evals: vec![0],
+            book_on: false,
+            book: OpeningBook::default(),
+            book_rng: Rng::new(1),
+            show_import: false,
+            pgn_input: String::new(),
+            pgn_error: None,
+            saved_games: Vec::new(),
+            saved_result: false,
+            training: TrainingController::new(),
+            training_status: TrainingStatus::default(),
+            training_run_dir: "runs/pawnstorm".to_owned(),
+            training_generations: 10,
+            training_error: None,
         }
     }
 }
@@ -1855,10 +3239,11 @@ mod tests {
         assert_eq!(shortcut_for(Key::U), Some(Shortcut::Undo));
         assert_eq!(shortcut_for(Key::H), Some(Shortcut::Hint));
         assert_eq!(shortcut_for(Key::F), Some(Shortcut::Flip));
+        assert_eq!(shortcut_for(Key::A), Some(Shortcut::Analyze));
         assert_eq!(shortcut_for(Key::Escape), Some(Shortcut::Escape));
         assert_eq!(shortcut_for(Key::Questionmark), Some(Shortcut::Help));
         assert_eq!(shortcut_for(Key::F1), Some(Shortcut::Help));
-        assert_eq!(shortcut_for(Key::A), None);
+        assert_eq!(shortcut_for(Key::Z), None);
         // Every listened-to key is actually mapped.
         for key in SHORTCUT_KEYS {
             assert!(shortcut_for(key).is_some(), "{key:?} is listened to but unmapped");
@@ -2074,6 +3459,259 @@ mod tests {
         let mut output = ctx.run_ui(raw_input(), |ui| app.modals(ui.ctx()));
         output.textures_delta.clear();
         assert!(app.promotion.is_some(), "without a choice the picker stays open");
+    }
+
+    #[test]
+    fn clock_ticks_the_side_to_move_and_flags() {
+        let mut clock = ChessClock::new(TimeControl::ThreePlusTwo);
+        assert!(clock.enabled);
+        assert_eq!(clock.seconds(0), 180.0);
+        assert_eq!(clock.seconds(1), 180.0);
+        // White's clock runs while it is White's turn.
+        assert!(!clock.tick(0, 1.5));
+        assert_eq!(clock.seconds(0), 178.5);
+        assert_eq!(clock.seconds(1), 180.0);
+        // After White's move the 3+2 increment is added back.
+        clock.on_move(0);
+        assert_eq!(clock.seconds(0), 180.5);
+        // Black ticks down and flags exactly when it reaches zero.
+        assert!(!clock.tick(1, 179.0));
+        assert!(clock.tick(1, 1.0));
+        assert_eq!(clock.seconds(1), 0.0);
+        // Extra time never goes below zero.
+        assert!(!clock.tick(1, 5.0));
+        assert_eq!(clock.seconds(1), 0.0);
+        // Unlimited clocks never tick.
+        let mut unlimited = ChessClock::new(TimeControl::Unlimited);
+        assert!(!unlimited.enabled);
+        assert!(!unlimited.tick(0, 10.0));
+        assert_eq!(unlimited.seconds(0), 0.0);
+    }
+
+    #[test]
+    fn clock_values_are_pure_and_clamped() {
+        assert_eq!(tick_clock_value(10.0, 2.5), 7.5);
+        assert_eq!(tick_clock_value(1.0, 5.0), 0.0);
+        assert_eq!(tick_clock_value(1.0, -3.0), 1.0);
+        assert_eq!(clock_after_move(3.0, 2.0), 5.0);
+        assert_eq!(clock_after_move(3.0, -2.0), 3.0);
+    }
+
+    #[test]
+    fn clocks_are_formatted_as_minutes_and_seconds() {
+        assert_eq!(format_clock(180.0), "3:00");
+        assert_eq!(format_clock(59.9), "0:59");
+        assert_eq!(format_clock(0.0), "0:00");
+        assert_eq!(format_clock(-5.0), "0:00");
+        assert_eq!(format_clock(3725.0), "62:05");
+    }
+
+    #[test]
+    fn multipv_excludes_found_lines_in_order() {
+        let legal = [
+            Move::new(12, 28),
+            Move::new(12, 20),
+            Move::new(6, 21),
+            Move::new(1, 18),
+        ];
+        // First search: every legal move is available.
+        assert_eq!(next_root_moves(&legal, &[]), Some(legal.to_vec()));
+        // After finding e2e4, the next search excludes it but keeps the order.
+        assert_eq!(next_root_moves(&legal, &[legal[0]]), Some(legal[1..].to_vec()));
+        // Two lines found: still the rest, in order.
+        assert_eq!(
+            next_root_moves(&legal, &[legal[2], legal[0]]),
+            Some(vec![legal[1], legal[3]])
+        );
+        // All moves covered: nothing left to search.
+        assert_eq!(next_root_moves(&legal, &legal), None);
+        assert_eq!(next_root_moves(&[], &[]), None);
+    }
+
+    #[test]
+    fn pv_arrows_use_the_first_move_of_each_line() {
+        let lines = vec![
+            AnalysisLine {
+                white_score: 30,
+                depth: 5,
+                pv: vec![Move::new(12, 28), Move::new(52, 36)],
+            },
+            AnalysisLine {
+                white_score: 10,
+                depth: 5,
+                pv: vec![Move::new(6, 21)],
+            },
+            AnalysisLine {
+                white_score: -20,
+                depth: 5,
+                pv: Vec::new(),
+            },
+        ];
+        assert_eq!(pv_arrows(&lines), vec![(12, 28), (6, 21)]);
+        assert!(pv_arrows(&[]).is_empty());
+    }
+
+    #[test]
+    fn book_matches_history_prefixes() {
+        let book = OpeningBook::parse(
+            "# a comment\n\
+             e2e4 e7e5 g1f3 b8c6\n\
+             e2e4 e7e5 f2f4\n\
+             e2e4 c7c5\n\
+             d2d4 d7d5\n\
+             not-a-move e7e5\n",
+        );
+        assert_eq!(book.lines.len(), 4, "the malformed line is skipped");
+        // After 1.e4 there are two distinct continuations (e5, c5), no dupes.
+        let after_e4 = book.continuations(&[Move::new(12, 28)]);
+        assert_eq!(after_e4.len(), 2);
+        assert!(after_e4.contains(&Move::new(52, 36))); // e7e5
+        assert!(after_e4.contains(&Move::new(50, 34))); // c7c5
+        // After 1.e4 e5 both lines continue: Nf3 and f4.
+        let after_e5 = book.continuations(&[Move::new(12, 28), Move::new(52, 36)]);
+        assert_eq!(after_e5.len(), 2);
+        assert!(after_e5.contains(&Move::new(6, 21))); // g1f3
+        assert!(after_e5.contains(&Move::new(13, 29))); // f2f4
+        // A line that is already complete has no continuation.
+        assert!(book
+            .continuations(&[
+                Move::new(12, 28),
+                Move::new(52, 36),
+                Move::new(13, 29)
+            ])
+            .is_empty());
+        // The book never suggests a move for a position it does not know.
+        let mut rng = Rng::new(7);
+        assert!(book.random_continuation(&[Move::new(0, 0)], &mut rng).is_none());
+        let pick = book.random_continuation(&[Move::new(12, 28)], &mut rng);
+        assert!(pick == Some(Move::new(52, 36)) || pick == Some(Move::new(50, 34)));
+    }
+
+    #[test]
+    fn uci_moves_parse_with_promotion() {
+        assert_eq!(parse_uci_move("e2e4"), Some(Move::new(12, 28)));
+        assert_eq!(
+            parse_uci_move("a7a8q"),
+            Some(Move::with_promo(48, 56, QUEEN as u8))
+        );
+        assert_eq!(
+            parse_uci_move("a7a8n"),
+            Some(Move::with_promo(48, 56, KNIGHT as u8))
+        );
+        assert_eq!(parse_uci_move("i2e4"), None);
+        assert_eq!(parse_uci_move("e9e4"), None);
+        assert_eq!(parse_uci_move("e2e"), None);
+        assert_eq!(parse_uci_move(""), None);
+    }
+
+    #[test]
+    fn pgn_filenames_are_timestamped() {
+        assert_eq!(pgn_filename(1_766_000_000), "game-1766000000.pgn");
+        // Timestamps sort chronologically as text.
+        assert!(pgn_filename(1_700_000_000) < pgn_filename(1_766_000_000));
+    }
+
+    #[test]
+    fn eval_graph_points_are_clamped_and_monotonic() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 50.0));
+        assert!(eval_graph_points(&[], rect).is_empty());
+        let points = eval_graph_points(&[0, 600, -600, 100_000], rect);
+        assert_eq!(points.len(), 4);
+        // x grows evenly from left to right.
+        assert!((points[0].x - 0.0).abs() < 1e-4);
+        assert!((points[3].x - 100.0).abs() < 1e-4);
+        assert!(points.windows(2).all(|pair| pair[0].x < pair[1].x));
+        // 0 is the middle, +6 pawns the top, -6 pawns the bottom (clamped).
+        assert!((points[0].y - 25.0).abs() < 1e-4);
+        assert!((points[1].y - 2.0).abs() < 1e-4);
+        assert!((points[2].y - 48.0).abs() < 1e-4);
+        assert!((points[3].y - points[1].y).abs() < 1e-4, "huge scores clamp");
+        // A single value sits in the middle.
+        let single = eval_graph_points(&[0], rect);
+        assert_eq!(single.len(), 1);
+        assert!((single[0].x - 50.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pgn_result_is_patched() {
+        let pgn = "[Event \"x\"]\n[Result \"*\"]\n\n1. e4 e5 *\n".to_owned();
+        let patched = pgn_with_result(pgn, "1-0");
+        assert!(patched.contains("[Result \"1-0\"]"), "{patched}");
+        assert!(patched.trim_end().ends_with("1-0"), "{patched}");
+        assert!(!patched.contains('*'), "{patched}");
+    }
+
+    #[test]
+    fn redo_replays_an_undone_move() {
+        let ctx = egui::Context::default();
+        let mut app = ChessApp::headless(&ctx);
+        app.play_move(Move::new(12, 28)); // e2e4
+        assert_eq!(app.game.history().len(), 1);
+        app.undo();
+        assert!(app.game.history().is_empty());
+        assert!(app.can_redo());
+        app.redo();
+        assert_eq!(app.game.history().len(), 1);
+        assert_eq!(app.game.history()[0].1, Move::new(12, 28));
+        assert!(!app.can_redo());
+    }
+
+    #[test]
+    fn pgn_import_replaces_the_game() {
+        let ctx = egui::Context::default();
+        let mut app = ChessApp::headless(&ctx);
+        app.pgn_input = "1. e4 e5 2. Nf3 Nc6".to_owned();
+        app.import_pgn();
+        assert!(app.pgn_error.is_none(), "{:?}", app.pgn_error);
+        assert_eq!(app.game.history().len(), 4);
+        assert!(!app.show_import);
+    }
+
+    #[test]
+    fn book_move_is_played_for_the_engine() {
+        let ctx = egui::Context::default();
+        let mut app = ChessApp::headless(&ctx);
+        app.book = OpeningBook::parse("e2e4 e7e5 g1f3");
+        app.book_on = true;
+        app.play_move(Move::new(12, 28)); // player: e4
+        // The engine is Black and the book answers e5 immediately.
+        assert_eq!(app.game.history().len(), 2);
+        assert_eq!(app.game.history()[1].1, Move::new(52, 36));
+    }
+
+    #[test]
+    fn illegal_book_move_falls_back_to_searching() {
+        let ctx = egui::Context::default();
+        let mut app = ChessApp::headless(&ctx);
+        // d2d4 is not legal for Black after 1.e4.
+        app.book = OpeningBook::parse("e2e4 d2d4");
+        app.book_on = true;
+        app.play_move(Move::new(12, 28));
+        assert_eq!(app.game.history().len(), 1, "the book move is rejected");
+        assert!(app.engine.is_searching() || app.search_key.is_some());
+    }
+
+    #[test]
+    fn every_side_tab_renders() {
+        let ctx = egui::Context::default();
+        let mut app = ChessApp::headless(&ctx);
+        let raw_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        for tab in [SideTab::Game, SideTab::Analysis, SideTab::Train, SideTab::Games] {
+            app.side_tab = tab;
+            let mut output = ctx.run_ui(raw_input(), |ui| app.side_panel(ui));
+            output.textures_delta.clear();
+        }
+        // Analysis on renders the MultiPV panel as well.
+        app.side_tab = SideTab::Analysis;
+        app.analysis_on = true;
+        let mut output = ctx.run_ui(raw_input(), |ui| app.side_panel(ui));
+        output.textures_delta.clear();
     }
 }
 

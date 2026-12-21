@@ -25,25 +25,31 @@ pub struct NnueEvaluator {
     acc: [Accumulator; 2],
     /// Saved accumulators: one entry per outstanding `push`.
     stack: Vec<[Accumulator; 2]>,
-    /// AVX2-friendly transposed copy of `value_w1`: `[VALUE_HIDDEN][INPUTS]`.
-    value_w1_t: Vec<i16>,
+    /// Pair-interleaved copy of `value_w1` for the AVX2 outer-product kernel:
+    /// pair `p` occupies `[p * 2 * VALUE_HIDDEN ..]` with the weights of inputs
+    /// `2p` and `2p + 1` adjacent (`[.., w(2p,j), w(2p+1,j), ..]`), so one
+    /// `madd` with a broadcast pair accumulates both inputs at once.
+    value_w1_pairs: Vec<i16>,
 }
 
 impl NnueEvaluator {
     pub fn new(weights: NetworkWeights) -> NnueEvaluator {
-        // Transpose [in][out] -> [out][in] so each output dot product reads
-        // contiguous memory (vectorizes with AVX2 madd).
-        let mut value_w1_t = vec![0i16; INPUTS * VALUE_HIDDEN];
-        for i in 0..INPUTS {
+        // Interleave the two inputs of every madd pair so the dense layer can
+        // be evaluated as an outer product (one broadcast per input pair).
+        let mut value_w1_pairs = vec![0i16; INPUTS * VALUE_HIDDEN];
+        for p in 0..INPUTS / 2 {
             for j in 0..VALUE_HIDDEN {
-                value_w1_t[j * INPUTS + i] = weights.value_w1[i * VALUE_HIDDEN + j];
+                value_w1_pairs[p * 2 * VALUE_HIDDEN + 2 * j] =
+                    weights.value_w1[(2 * p) * VALUE_HIDDEN + j];
+                value_w1_pairs[p * 2 * VALUE_HIDDEN + 2 * j + 1] =
+                    weights.value_w1[(2 * p + 1) * VALUE_HIDDEN + j];
             }
         }
         NnueEvaluator {
             weights,
             acc: [[0; FT_OUT]; 2],
             stack: Vec::with_capacity(128),
-            value_w1_t,
+            value_w1_pairs,
         }
     }
 
@@ -73,27 +79,35 @@ impl NnueEvaluator {
         act
     }
 
+    /// Clipped-ReLU inputs as i16, the width the dense layers consume.
+    #[inline]
+    fn activations16(&self, pos: &Position) -> [i16; INPUTS] {
+        let mut act = [0i16; INPUTS];
+        if self.stack.is_empty() {
+            // No incremental state: rebuild both perspectives from scratch.
+            let mut acc = [[0i16; FT_OUT]; 2];
+            for p in 0..2 {
+                refresh_perspective(&mut acc[p], &self.weights, pos, p);
+            }
+            fill_activations16(&acc, pos.side as usize, &mut act);
+        } else {
+            fill_activations16(&self.acc, pos.side as usize, &mut act);
+        }
+        act
+    }
+
     /// Integer value head. Returns centipawns from the side to move.
-    fn value(&self, act: &[i32; INPUTS]) -> i32 {
+    fn value(&self, act: &[i16; INPUTS]) -> i32 {
         let w = &self.weights;
         debug_assert_eq!(w.value_hidden, VALUE_HIDDEN);
 
-        let mut act16 = [0i16; INPUTS];
-        for (dst, &src) in act16.iter_mut().zip(act.iter()) {
-            *dst = src as i16;
-        }
-
         let mut v1 = [0i32; VALUE_HIDDEN];
-        v1.copy_from_slice(&w.value_b1);
-        for (j, v) in v1.iter_mut().enumerate() {
-            let row = &self.value_w1_t[j * INPUTS..(j + 1) * INPUTS];
-            *v += dot_i16(&act16, row);
-        }
+        value_layer(act, &self.value_w1_pairs, &mut v1);
 
         let mut v2 = w.value_b2;
-        for (v, &weight) in v1.iter().zip(&w.value_w2) {
-            let h = (v >> w.shift1).clamp(0, 255);
-            v2 += h * weight as i32;
+        for (j, &v) in v1.iter().enumerate() {
+            let h = ((v + w.value_b1[j]) >> w.shift1).clamp(0, 255);
+            v2 += h * w.value_w2[j] as i32;
         }
 
         (((v2 >> w.shift2) as f32) * w.value_scale) as i32
@@ -181,7 +195,7 @@ impl NnueEvaluator {
 
 impl Evaluator for NnueEvaluator {
     fn evaluate(&self, pos: &Position) -> i32 {
-        let act = self.activations(pos);
+        let act = self.activations16(pos);
         self.value(&act)
     }
 
@@ -231,6 +245,15 @@ fn feature_index(king_sq: u8, pc: u8, sq: u8, perspective: usize) -> usize {
 #[inline]
 fn add_row(acc: &mut Accumulator, row: &[i16]) {
     debug_assert_eq!(row.len(), FT_OUT);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was detected at runtime; both slices have
+            // FT_OUT i16 elements.
+            unsafe { add_row_avx2(acc, row) };
+            return;
+        }
+    }
     for (a, &w) in acc.iter_mut().zip(row) {
         *a = a.wrapping_add(w);
     }
@@ -239,8 +262,43 @@ fn add_row(acc: &mut Accumulator, row: &[i16]) {
 #[inline]
 fn sub_row(acc: &mut Accumulator, row: &[i16]) {
     debug_assert_eq!(row.len(), FT_OUT);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was detected at runtime; both slices have
+            // FT_OUT i16 elements.
+            unsafe { sub_row_avx2(acc, row) };
+            return;
+        }
+    }
     for (a, &w) in acc.iter_mut().zip(row) {
         *a = a.wrapping_sub(w);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_row_avx2(acc: &mut Accumulator, row: &[i16]) {
+    use std::arch::x86_64::*;
+    let ap = acc.as_mut_ptr() as *mut __m256i;
+    let rp = row.as_ptr() as *const __m256i;
+    for i in 0..FT_OUT / 16 {
+        let a = _mm256_loadu_si256(ap.add(i));
+        let w = _mm256_loadu_si256(rp.add(i));
+        _mm256_storeu_si256(ap.add(i), _mm256_add_epi16(a, w));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sub_row_avx2(acc: &mut Accumulator, row: &[i16]) {
+    use std::arch::x86_64::*;
+    let ap = acc.as_mut_ptr() as *mut __m256i;
+    let rp = row.as_ptr() as *const __m256i;
+    for i in 0..FT_OUT / 16 {
+        let a = _mm256_loadu_si256(ap.add(i));
+        let w = _mm256_loadu_si256(rp.add(i));
+        _mm256_storeu_si256(ap.add(i), _mm256_sub_epi16(a, w));
     }
 }
 
@@ -377,48 +435,75 @@ fn fill_activations(acc: &[Accumulator; 2], pos: &Position, act: &mut [i32; INPU
     }
 }
 
-/// i16 dot product, vectorized with AVX2 when the CPU supports it.
+/// Same as `fill_activations`, but writes i16 directly.
 #[inline]
-fn dot_i16(a: &[i16], w: &[i16]) -> i32 {
-    debug_assert_eq!(a.len(), w.len());
+fn fill_activations16(acc: &[Accumulator; 2], stm: usize, act: &mut [i16; INPUTS]) {
+    for (a, &v) in act[..FT_OUT].iter_mut().zip(&acc[stm]) {
+        *a = v.clamp(0, 255);
+    }
+    for (a, &v) in act[FT_OUT..].iter_mut().zip(&acc[stm ^ 1]) {
+        *a = v.clamp(0, 255);
+    }
+}
+
+/// `v1[j] = sum_i act[i] * w1[i][j]` over the pair-interleaved weight layout.
+#[inline]
+fn value_layer(act: &[i16; INPUTS], pairs: &[i16], out: &mut [i32; VALUE_HIDDEN]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 support was detected at runtime and both slices
-            // are valid for reads of `a.len()` elements.
-            return unsafe { dot_i16_avx2(a, w) };
+            // SAFETY: AVX2 support was detected at runtime; `act` has INPUTS
+            // elements, `pairs` INPUTS * VALUE_HIDDEN and `out` VALUE_HIDDEN.
+            unsafe { value_layer_avx2(act, pairs, out) };
+            return;
         }
     }
-    a.iter()
-        .zip(w.iter())
-        .map(|(&x, &y)| x as i32 * y as i32)
-        .sum()
+    value_layer_scalar(act, pairs, out);
 }
 
+fn value_layer_scalar(act: &[i16; INPUTS], pairs: &[i16], out: &mut [i32; VALUE_HIDDEN]) {
+    for o in out.iter_mut() {
+        *o = 0;
+    }
+    for p in 0..INPUTS / 2 {
+        let x0 = act[2 * p] as i32;
+        let x1 = act[2 * p + 1] as i32;
+        if x0 == 0 && x1 == 0 {
+            continue;
+        }
+        let row = &pairs[p * 2 * VALUE_HIDDEN..(p + 1) * 2 * VALUE_HIDDEN];
+        for (j, o) in out.iter_mut().enumerate() {
+            *o += x0 * row[2 * j] as i32 + x1 * row[2 * j + 1] as i32;
+        }
+    }
+}
+
+/// AVX2 outer product: one broadcast per input pair, four YMM accumulators
+/// (8 outputs each), no horizontal reduction until the final stores.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn dot_i16_avx2(a: &[i16], w: &[i16]) -> i32 {
+unsafe fn value_layer_avx2(act: &[i16; INPUTS], pairs: &[i16], out: &mut [i32; VALUE_HIDDEN]) {
     use std::arch::x86_64::*;
-    let n = a.len();
-    let mut acc = _mm256_setzero_si256();
-    let mut i = 0;
-    while i + 16 <= n {
-        let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
-        let vw = _mm256_loadu_si256(w.as_ptr().add(i) as *const __m256i);
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(va, vw));
-        i += 16;
+    let mut a0 = _mm256_setzero_si256();
+    let mut a1 = _mm256_setzero_si256();
+    let mut a2 = _mm256_setzero_si256();
+    let mut a3 = _mm256_setzero_si256();
+    let mut row = pairs.as_ptr() as *const __m256i;
+    // Two adjacent i16 activations are one i32 pair `x0 | x1 << 16` in memory.
+    let av = act.as_ptr() as *const i32;
+    for p in 0..INPUTS / 2 {
+        let va = _mm256_set1_epi32(*av.add(p));
+        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(va, _mm256_loadu_si256(row)));
+        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(va, _mm256_loadu_si256(row.add(1))));
+        a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(va, _mm256_loadu_si256(row.add(2))));
+        a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(va, _mm256_loadu_si256(row.add(3))));
+        row = row.add(4);
     }
-    let hi = _mm256_extracti128_si256(acc, 1);
-    let lo = _mm256_castsi256_si128(acc);
-    let s = _mm_add_epi32(lo, hi);
-    let s = _mm_hadd_epi32(s, s);
-    let s = _mm_hadd_epi32(s, s);
-    let mut sum = _mm_cvtsi128_si32(s);
-    while i < n {
-        sum += a[i] as i32 * w[i] as i32;
-        i += 1;
-    }
-    sum
+    let o = out.as_mut_ptr() as *mut __m256i;
+    _mm256_storeu_si256(o, a0);
+    _mm256_storeu_si256(o.add(1), a1);
+    _mm256_storeu_si256(o.add(2), a2);
+    _mm256_storeu_si256(o.add(3), a3);
 }
 
 #[cfg(test)]
@@ -428,19 +513,33 @@ mod tests {
     use crate::eval::weights::{test_support as synth, NetworkWeights};
 
     #[test]
-    fn dot_i16_matches_scalar_reference() {
+    fn value_layer_dispatch_matches_scalar_reference() {
+        let ev = evaluator();
         let mut rng = crate::rng::Rng::new(3);
-        for len in [16usize, 32, 33, 511, 512, 528] {
-            let a: Vec<i16> = (0..len).map(|_| (rng.next_u32() % 512) as i16).collect();
-            let w: Vec<i16> = (0..len)
-                .map(|_| (rng.next_u32() % 1024) as i16 - 512)
-                .collect();
-            let expected: i32 = a
-                .iter()
-                .zip(&w)
-                .map(|(&x, &y)| x as i32 * y as i32)
-                .sum();
-            assert_eq!(dot_i16(&a, &w), expected, "length {len}");
+        for _ in 0..8 {
+            let mut acc = [[0i16; FT_OUT]; 2];
+            for p in 0..2 {
+                for a in acc[p].iter_mut() {
+                    // Mix of negative (clamped) and positive values.
+                    *a = (rng.next_u32() % 400) as i16 - 120;
+                }
+            }
+            let stm = (rng.next_u32() % 2) as usize;
+            let mut act = [0i16; INPUTS];
+            super::fill_activations16(&acc, stm, &mut act);
+            let mut got = [0i32; VALUE_HIDDEN];
+            super::value_layer(&act, &ev.value_w1_pairs, &mut got);
+            let mut expected = [0i32; VALUE_HIDDEN];
+            super::value_layer_scalar(&act, &ev.value_w1_pairs, &mut expected);
+            assert_eq!(got, expected);
+            // And against the plain dense formulation on the original weights.
+            for j in 0..VALUE_HIDDEN {
+                let mut sum = 0i32;
+                for i in 0..INPUTS {
+                    sum += act[i] as i32 * ev.weights.value_w1[i * VALUE_HIDDEN + j] as i32;
+                }
+                assert_eq!(got[j], sum, "output {j}");
+            }
         }
     }
     use crate::eval::Evaluator;

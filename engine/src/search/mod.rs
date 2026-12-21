@@ -1,5 +1,6 @@
 //! Iterative deepening alpha-beta search with PVS, transposition table,
-//! quiescence, aspiration windows, LMR, null move pruning and move ordering.
+//! quiescence (SEE/delta pruned), aspiration windows, LMR, null move pruning
+//! with verification, internal iterative deepening and move ordering.
 
 pub mod ordering;
 pub mod timeman;
@@ -10,14 +11,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::board::{
-    count, generate_legal, Move, MoveList, Position, BISHOP, KNIGHT, PAWN, QUEEN, ROOK,
+    count, generate_legal, generate_noisy, Move, MoveList, Position, BISHOP, KNIGHT, PAWN, QUEEN,
+    ROOK,
 };
 use crate::eval::Evaluator;
-use ordering::MoveOrderer;
+use ordering::{see, MoveOrderer};
 use tt::{
     score_from_tt, score_to_tt, TranspositionTable, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER,
     MATE_SCORE, MATE_THRESHOLD, MAX_PLY,
 };
+
+/// Maximum number of check extensions along a single path. Bounds the tree on
+/// perpetual-check lines.
+const MAX_CHECK_EXT: u8 = 8;
 
 /// Search limits coming from UCI or self-play.
 #[derive(Clone, Debug, Default)]
@@ -60,6 +66,9 @@ pub struct Searcher {
     pub orderer: MoveOrderer,
     /// Set externally (e.g. UCI `stop`) to abort the search.
     pub stop: Arc<AtomicBool>,
+    /// Restricts the root moves of the next search (analysis / MultiPV).
+    /// Must be a non-empty subset of the legal root moves when set.
+    pub root_moves: Option<Vec<Move>>,
 }
 
 impl Searcher {
@@ -68,7 +77,13 @@ impl Searcher {
             tt: TranspositionTable::new(hash_mb),
             orderer: MoveOrderer::new(),
             stop: Arc::new(AtomicBool::new(false)),
+            root_moves: None,
         }
+    }
+
+    /// Restricts (or clears, with `None`) the root move set.
+    pub fn set_root_moves(&mut self, moves: Option<Vec<Move>>) {
+        self.root_moves = moves;
     }
 
     pub fn clear(&mut self) {
@@ -92,6 +107,7 @@ impl Searcher {
         let (soft_time, hard_time) = timeman::allocate(limits, pos.side_to_move(), 32);
         eval.set_position(pos);
         self.orderer.age();
+        self.tt.new_search();
         self.stop.store(false, Ordering::Relaxed);
 
         let mut ctx = Ctx {
@@ -106,8 +122,12 @@ impl Searcher {
             aborted: false,
             seldepth: 0,
             path: [0; MAX_PLY],
+            move_path: [Move::NONE; MAX_PLY],
+            ext_used: [0; MAX_PLY],
+            no_null: false,
             pv: [[Move::NONE; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
+            root_moves: self.root_moves.clone(),
         };
 
         let max_depth = limits
@@ -200,11 +220,22 @@ impl Searcher {
             }
         }
 
-        // Never return a move the engine cannot play.
+        // Never return a move the engine cannot play (and keep the root
+        // restriction honoured even if the search stopped immediately).
         if best_move.is_none() {
             let mut list = MoveList::new();
             generate_legal(pos, &mut list);
-            if !list.is_empty() {
+            let mut restricted = MoveList::new();
+            if let Some(allowed) = &self.root_moves {
+                for mv in list.iter() {
+                    if allowed.contains(&mv) {
+                        restricted.push(mv);
+                    }
+                }
+            }
+            if !restricted.is_empty() {
+                best_move = restricted.get(0);
+            } else if !list.is_empty() {
                 best_move = list.get(0);
             }
         }
@@ -234,8 +265,16 @@ struct Ctx<'a> {
     seldepth: usize,
     /// Zobrist keys of the current search path (for repetition detection).
     path: [u64; MAX_PLY],
+    /// Move that led to each ply (counter-move heuristic).
+    move_path: [Move; MAX_PLY],
+    /// Check extensions used along the path (extension budget).
+    ext_used: [u8; MAX_PLY],
+    /// Set while a null-move verification search runs.
+    no_null: bool,
     pv: [[Move; MAX_PLY]; MAX_PLY],
     pv_len: [usize; MAX_PLY],
+    /// Root move restriction (analysis / MultiPV).
+    root_moves: Option<Vec<Move>>,
 }
 
 impl Ctx<'_> {
@@ -290,35 +329,7 @@ fn insufficient_material(pos: &Position) -> bool {
     minors <= 1
 }
 
-/// Material value used for delta pruning in quiescence.
-#[inline]
-fn piece_value(pt: usize) -> i32 {
-    match pt {
-        PAWN => 100,
-        KNIGHT => 320,
-        BISHOP => 330,
-        ROOK => 500,
-        QUEEN => 900,
-        _ => 0,
-    }
-}
-
-#[inline]
-fn capture_gain(pos: &Position, mv: Move) -> i32 {
-    let victim = pos.piece_at(mv.to());
-    let gain = if victim != 0 {
-        piece_value(crate::board::piece_type(victim))
-    } else {
-        0
-    };
-    let promo = if mv.promo() != 0 {
-        piece_value(mv.promo() as usize) - piece_value(PAWN)
-    } else {
-        0
-    };
-    gain + promo
-}
-
+#[allow(clippy::too_many_arguments)]
 fn negamax(
     ctx: &mut Ctx,
     pos: &mut Position,
@@ -371,9 +382,16 @@ fn negamax(
     }
 
     let in_check = pos.in_check();
-    if in_check {
-        depth += 1; // check extension
+
+    // Check extension, limited so perpetual checks cannot explode the tree.
+    let ext_base = if ply == 0 { 0 } else { ctx.ext_used[ply - 1] };
+    if in_check && depth > 0 && ext_base < MAX_CHECK_EXT {
+        depth += 1;
+        ctx.ext_used[ply] = ext_base + 1;
+    } else {
+        ctx.ext_used[ply] = ext_base;
     }
+
     if depth <= 0 {
         return quiescence(ctx, pos, alpha, beta, ply);
     }
@@ -394,27 +412,49 @@ fn negamax(
         return static_eval;
     }
 
-    // Null move pruning.
+    // Null move pruning with a verification guard at higher depths.
     if !pv_node
         && !in_check
+        && !ctx.no_null
         && depth >= 3
         && static_eval >= beta
         && has_non_pawn_material(pos, pos.side_to_move())
     {
-        let undo = pos.make_null();
         let r = 3 + depth / 5;
+        ctx.move_path[ply + 1] = Move::NONE;
+        let undo = pos.make_null();
         let score = -negamax(ctx, pos, depth - 1 - r, -beta, -beta + 1, ply + 1);
         pos.unmake_null(undo);
         if ctx.aborted {
             return 0;
         }
         if score >= beta && score.abs() < MATE_THRESHOLD {
-            return beta;
+            // At high depth, re-verify the cutoff with null move disabled:
+            // zugzwang-ish positions can otherwise be pruned incorrectly.
+            if depth >= 9 {
+                ctx.no_null = true;
+                let v = negamax(ctx, pos, depth - 1 - r, beta - 1, beta, ply);
+                ctx.no_null = false;
+                ctx.pv_len[ply] = 0;
+                if ctx.aborted {
+                    return 0;
+                }
+                if v >= beta {
+                    return beta;
+                }
+            } else {
+                return beta;
+            }
         }
     }
 
     let mut list = MoveList::new();
     generate_legal(pos, &mut list);
+    if ply == 0 {
+        if let Some(allowed) = &ctx.root_moves {
+            list.retain(|mv| allowed.contains(&mv));
+        }
+    }
     if list.is_empty() {
         return if in_check {
             -MATE_SCORE + ply as i32
@@ -428,13 +468,48 @@ fn negamax(
     let mut best_move = Move::NONE;
     let mut moves_searched = 0i32;
 
-    let mut i = 0;
-    while i < list.len() {
-        list.pick_best(i, |mv| ctx.orderer.score(pos, mv, tt_move, ply));
-        let mv = list.get(i);
-        i += 1;
+    // Score every move once, then run a selection sort over the scores. SEE
+    // is computed lazily, only for captures that actually get selected.
+    let n = list.len();
+    let prev = ctx.move_path[ply];
+    let mut scores = [0i32; crate::board::movegen::MAX_MOVES];
+    for (j, s) in scores.iter_mut().enumerate().take(n) {
+        *s = ctx.orderer.score(pos, list.get(j), tt_move, ply, prev);
+    }
 
+    let mut remaining = n;
+    while remaining > 0 {
+        let mut best = usize::MAX;
+        let mut best_ord = i32::MIN;
+        for j in 0..n {
+            if scores[j] > best_ord {
+                best_ord = scores[j];
+                best = j;
+            }
+        }
+        if best == usize::MAX {
+            break;
+        }
+        let mv = list.get(best);
         let is_quiet = !pos.is_capture(mv) && mv.promo() == 0;
+
+        // Lazy SEE for captures: defer losing ones to the end (or prune).
+        // Any score below -900_000 means SEE was already applied.
+        if !is_quiet && best_ord > -900_000 {
+            let s = see(pos, mv);
+            if s < 0 {
+                scores[best] = -1_000_000 + (best_ord - ordering::SCORE_CAPTURE).clamp(0, 999);
+                if !pv_node || depth <= 2 {
+                    scores[best] = i32::MIN;
+                    remaining -= 1;
+                }
+                continue;
+            }
+            scores[best] += s;
+        }
+
+        scores[best] = i32::MIN;
+        remaining -= 1;
 
         if !pv_node && !in_check && is_quiet && best_score > -MATE_THRESHOLD {
             // Late move pruning.
@@ -447,6 +522,7 @@ fn negamax(
             }
         }
 
+        ctx.move_path[ply + 1] = mv;
         ctx.eval.push(pos, mv);
         let undo = pos.make_move(mv);
         let new_depth = depth - 1;
@@ -456,11 +532,26 @@ fn negamax(
         } else {
             let mut r = 0;
             if depth >= 3 && moves_searched >= 3 && is_quiet {
-                r = ((moves_searched as f64).ln() * (depth as f64).ln() / 2.0) as i32;
-                r = r.clamp(1, new_depth - 1);
+                // Log-log reduction with a bonus for moves ordering likes.
+                let l = (moves_searched as f64).ln();
+                let d = (depth as f64).ln();
+                let mut red = (0.77 + 0.30 * l * d) as i32;
+                if best_ord >= ordering::SCORE_KILLER {
+                    red -= 1;
+                }
+                if pos.in_check() {
+                    red -= 1;
+                }
+                r = red.clamp(0, new_depth - 1);
             }
-            let mut s = -negamax(ctx, pos, new_depth - r, -alpha - 1, -alpha, ply + 1);
-            if s > alpha && r > 0 {
+            let mut s;
+            if r > 0 {
+                s = -negamax(ctx, pos, new_depth - r, -alpha - 1, -alpha, ply + 1);
+                // Fail high under reduction: re-search at full depth.
+                if s > alpha {
+                    s = -negamax(ctx, pos, new_depth, -alpha - 1, -alpha, ply + 1);
+                }
+            } else {
                 s = -negamax(ctx, pos, new_depth, -alpha - 1, -alpha, ply + 1);
             }
             if s > alpha && s < beta {
@@ -487,10 +578,13 @@ fn negamax(
                 ctx.pv[ply][1..1 + child_len].copy_from_slice(&child[..child_len]);
                 ctx.pv_len[ply] = child_len + 1;
                 if score >= beta {
-                    ctx.orderer.on_cutoff(pos, mv, ply, depth);
+                    ctx.orderer.on_cutoff(pos, mv, ply, depth, prev);
                     break;
                 }
             }
+        } else if is_quiet {
+            // Quiet move that failed to raise alpha: penalize it.
+            ctx.orderer.on_fail_low(pos, mv, depth);
         }
     }
 
@@ -541,24 +635,53 @@ fn quiescence(ctx: &mut Ctx, pos: &mut Position, mut alpha: i32, beta: i32, ply:
     let mut best = stand;
 
     let mut list = MoveList::new();
-    generate_legal(pos, &mut list);
-    if in_check && list.is_empty() {
-        return -MATE_SCORE + ply as i32;
+    if in_check {
+        // Full evasions while in check (and detect mate).
+        generate_legal(pos, &mut list);
+        if list.is_empty() {
+            return -MATE_SCORE + ply as i32;
+        }
+    } else {
+        // Only captures and promotions outside check.
+        generate_noisy(pos, &mut list);
     }
-    let mut i = 0;
+
+    let n = list.len();
+    let prev = ctx.move_path[ply];
+    let mut scores = [0i32; crate::board::movegen::MAX_MOVES];
+    for (j, s) in scores.iter_mut().enumerate().take(n) {
+        *s = ctx.orderer.score(pos, list.get(j), Move::NONE, ply, prev);
+    }
+
     let mut searched = 0;
-    while i < list.len() {
-        list.pick_best(i, |mv| ctx.orderer.score(pos, mv, Move::NONE, ply));
-        let mv = list.get(i);
-        i += 1;
-        let noisy = pos.is_capture(mv) || mv.promo() != 0;
-        if !in_check && !noisy {
-            continue;
+    for _ in 0..n {
+        let mut best_i = usize::MAX;
+        let mut best_ord = i32::MIN;
+        for j in 0..n {
+            if scores[j] > best_ord {
+                best_ord = scores[j];
+                best_i = j;
+            }
         }
-        // Delta pruning.
-        if !in_check && stand + capture_gain(pos, mv) + 200 < alpha {
-            continue;
+        if best_i == usize::MAX {
+            break;
         }
+        scores[best_i] = i32::MIN;
+        let mv = list.get(best_i);
+
+        if !in_check {
+            // SEE pruning: skip captures that lose material by force.
+            let gain = see(pos, mv);
+            if gain < 0 {
+                continue;
+            }
+            // Delta pruning: even a best-case capture cannot raise alpha.
+            if stand + gain + 150 <= alpha {
+                continue;
+            }
+        }
+
+        ctx.move_path[ply + 1] = mv;
         ctx.eval.push(pos, mv);
         let undo = pos.make_move(mv);
         let score = -quiescence(ctx, pos, -beta, -alpha, ply + 1);

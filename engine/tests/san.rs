@@ -14,6 +14,14 @@ fn sq(file: u8, rank: u8) -> u8 {
     make_square(file, rank)
 }
 
+/// Error message from a PGN import that must fail.
+fn import_err(pgn: &str) -> String {
+    match Game::from_pgn(pgn) {
+        Ok(_) => panic!("expected PGN import to fail: {pgn}"),
+        Err(err) => err,
+    }
+}
+
 /// First legal move from `from` to `to`. Move generation lists the queen
 /// promotion first, so promotion tests get a queen.
 fn find(pos: &Position, from: u8, to: u8) -> Move {
@@ -225,4 +233,78 @@ fn game_to_pgn_reports_mate_and_draws() {
     assert!(matches!(draw_game.status(), GameStatus::Draw(_)));
     let draw_pgn = draw_game.to_pgn();
     assert!(draw_pgn.contains("[Result \"1/2-1/2\"]"), "{draw_pgn}");
+}
+
+#[test]
+fn pgn_roundtrip_preserves_the_game() {
+    let mut game = Game::new(PlayerSide::White);
+    for (from, to) in [(12u8, 28u8), (52, 36), (6, 21), (57, 42), (5, 33)] {
+        let mv = find(game.position(), from, to);
+        game.push_move(mv);
+    }
+    let pgn = game.to_pgn();
+    let imported = Game::from_pgn(&pgn).expect("our own PGN export must import");
+    assert_eq!(imported.history_san(), game.history_san());
+    assert_eq!(imported.position().to_fen(), game.position().to_fen());
+    assert!(!imported.flipped());
+}
+
+#[test]
+fn pgn_import_skips_comments_variations_and_annotations() {
+    let pgn = r#"
+[Event "Import test"]
+[Site "?"]
+[Result "1-0"]
+
+1. e4 {king pawn} e5 (1... c5 2. Nf3 {sicilian} d6) 2. Nf3 $1 Nc6 3. Bb5 a6! 4. Ba4 1-0
+"#;
+    let game = Game::from_pgn(pgn).expect("valid PGN");
+    assert_eq!(
+        game.history_san(),
+        ["e4", "e5", "Nf3", "Nc6", "Bb5", "a6", "Ba4"]
+    );
+}
+
+#[test]
+fn pgn_import_uses_the_fen_header() {
+    let pgn = "[Event \"From a FEN\"]\n\
+               [FEN \"rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1\"]\n\
+               \n\
+               1... e5 2. Nf3 Nc6 *";
+    let game = Game::from_pgn(pgn).expect("valid PGN");
+    assert_eq!(game.history_san(), ["e5", "Nf3", "Nc6"]);
+    assert!(!game.flipped(), "PGN import is always unflipped");
+}
+
+#[test]
+fn pgn_import_accepts_uci_tokens() {
+    let game = Game::from_pgn("1. e2e4 e7e5 2. g1f3").expect("valid PGN");
+    assert_eq!(game.history_san(), ["e4", "e5", "Nf3"]);
+}
+
+#[test]
+fn pgn_import_normalizes_castling_zeros() {
+    let pgn = "[FEN \"r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1\"]\n\n1. 0-0 0-0-0";
+    let game = Game::from_pgn(pgn).expect("valid PGN");
+    assert_eq!(game.history_san(), ["O-O", "O-O-O"]);
+}
+
+#[test]
+fn pgn_import_rejects_an_illegal_move() {
+    let err = import_err("1. e4 e5 2. Nf6");
+    assert!(err.contains("Nf6"), "{err}");
+}
+
+#[test]
+fn pgn_import_reports_an_ambiguous_move() {
+    // Both knights can reach e5, so `Ne5` needs disambiguation.
+    let pgn = "[FEN \"4k3/8/8/8/8/3N1N2/8/4K3 w - - 0 1\"]\n\n1. Ne5";
+    let err = import_err(pgn);
+    assert!(err.contains("ambiguous"), "{err}");
+}
+
+#[test]
+fn pgn_import_rejects_a_bad_fen_header() {
+    let err = import_err("[FEN \"not a fen\"]\n\n1. e4");
+    assert!(err.contains("FEN"), "{err}");
 }

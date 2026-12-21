@@ -1,9 +1,13 @@
 //! Precomputed attack tables for all piece types.
 //!
 //! Knight/king/pawn attacks are tiny leaper tables. Sliding attacks use BMI2
-//! `pext` when the CPU supports it, with a classic magic-bitboard fallback
-//! generated at startup. Every table (including the magic constants) is
-//! generated at runtime from `crate::rng`; no published tables are borrowed.
+//! `pext` when the build targets a CPU that has it (or when it is detected at
+//! runtime), with a classic magic-bitboard fallback generated at startup.
+//! Every table (including the magic constants) is generated at runtime from
+//! `crate::rng`; no published tables are borrowed.
+//!
+//! Hot callers can grab `tables()` once and index the arrays directly, which
+//! keeps the `LazyLock` check out of per-square loops.
 
 use super::bitboard::{bb, Bitboard};
 use crate::rng::Rng;
@@ -97,14 +101,15 @@ fn relevant_mask(sq: u8, dirs: &[(i8, i8); 4]) -> Bitboard {
     mask
 }
 
-/// Parallel bit extract, used only when BMI2 has been detected at runtime
-/// (or on non-x86 targets, where the portable implementation is the only one).
-#[inline]
+/// Parallel bit extract, used only when BMI2 is available (at compile time
+/// via `target-cpu`, or detected at runtime for non-native builds).
+#[inline(always)]
 fn pext_u64(val: u64, mask: u64) -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: this is only called on the pext path, which is selected
-        // after `is_x86_feature_detected!("bmi2")` returned true.
+        // after the CPU proved it supports BMI2 (compile-time target feature
+        // or `is_x86_feature_detected!`).
         unsafe { std::arch::x86_64::_pext_u64(val, mask) }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -136,47 +141,68 @@ fn bmi2_available() -> bool {
     }
 }
 
+/// Per-square data for one sliding piece table, packed together so a lookup
+/// touches a single cache line.
+#[derive(Clone, Copy)]
+struct SliderEntry {
+    mask: Bitboard,
+    magic: u64,
+    offset: u32,
+    shift: u8,
+}
+
 /// Sliding attack tables: either pext-indexed or magic-indexed.
-struct Slider {
-    masks: [Bitboard; 64],
-    offsets: [u32; 64],
-    magics: [u64; 64],
-    shifts: [u8; 64],
+pub(crate) struct Slider {
+    entries: [SliderEntry; 64],
     table: Vec<Bitboard>,
     pext: bool,
 }
 
 impl Slider {
-    #[inline]
-    fn attacks(&self, sq: u8, occ: Bitboard) -> Bitboard {
-        let s = sq as usize;
-        let index = if self.pext {
-            pext_u64(occ, self.masks[s]) as usize
-        } else {
-            ((occ & self.masks[s]).wrapping_mul(self.magics[s]) >> self.shifts[s]) as usize
+    #[inline(always)]
+    pub(crate) fn attacks(&self, sq: u8, occ: Bitboard) -> Bitboard {
+        let e = &self.entries[(sq & 63) as usize];
+        // Dispatch is decided once at table build time; with a native
+        // `target-cpu` the pext branch is resolved at compile time.
+        #[cfg(target_feature = "bmi2")]
+        let index = {
+            debug_assert!(self.pext);
+            pext_u64(occ, e.mask) as usize
         };
-        self.table[self.offsets[s] as usize + index]
+        #[cfg(not(target_feature = "bmi2"))]
+        let index = if self.pext {
+            pext_u64(occ, e.mask) as usize
+        } else {
+            ((occ & e.mask).wrapping_mul(e.magic) >> e.shift) as usize
+        };
+        debug_assert!(e.offset as usize + index < self.table.len());
+        // SAFETY: `offset` is the start of this square's slice and `index` is
+        // below the slice length (2^bits), which is how the table was sized.
+        unsafe { *self.table.get_unchecked(e.offset as usize + index) }
     }
 
     fn build(dirs: &[(i8, i8); 4], seed: u64, use_pext: bool) -> Slider {
-        let mut masks = [0u64; 64];
-        let mut offsets = [0u32; 64];
-        let mut shifts = [0u8; 64];
+        let mut entries = [SliderEntry {
+            mask: 0,
+            magic: 0,
+            offset: 0,
+            shift: 0,
+        }; 64];
         let mut total = 0usize;
         for sq in 0..64 {
             let mask = relevant_mask(sq as u8, dirs);
-            masks[sq] = mask;
-            shifts[sq] = 64 - mask.count_ones() as u8;
-            offsets[sq] = total as u32;
-            total += 1usize << mask.count_ones();
+            let bits = mask.count_ones();
+            entries[sq].mask = mask;
+            entries[sq].shift = (64 - bits) as u8;
+            entries[sq].offset = total as u32;
+            total += 1usize << bits;
         }
-        let mut magics = [0u64; 64];
         let mut table = vec![0u64; total];
 
         if use_pext {
             for sq in 0..64 {
-                let mask = masks[sq];
-                let base = offsets[sq] as usize;
+                let mask = entries[sq].mask;
+                let base = entries[sq].offset as usize;
                 let mut subset = 0u64;
                 loop {
                     table[base + pext_u64(subset, mask) as usize] =
@@ -195,11 +221,11 @@ impl Slider {
             let mut values = vec![0u64; 4096];
             let mut current_epoch = 0u32;
             for sq in 0..64 {
-                let mask = masks[sq];
+                let mask = entries[sq].mask;
                 let bits = mask.count_ones();
                 let n = 1usize << bits;
-                let shift = shifts[sq];
-                let base = offsets[sq] as usize;
+                let shift = entries[sq].shift;
+                let base = entries[sq].offset as usize;
                 let mut subset = 0u64;
                 for i in 0..n {
                     occupancy[i] = subset;
@@ -222,7 +248,7 @@ impl Slider {
                             continue 'search;
                         }
                     }
-                    magics[sq] = magic;
+                    entries[sq].magic = magic;
                     for i in 0..n {
                         let index = (occupancy[i].wrapping_mul(magic) >> shift) as usize;
                         table[base + index] = reference[i];
@@ -233,10 +259,7 @@ impl Slider {
         }
 
         Slider {
-            masks,
-            offsets,
-            magics,
-            shifts,
+            entries,
             table,
             pext: use_pext,
         }
@@ -244,13 +267,13 @@ impl Slider {
 }
 
 /// All attack tables, built once on first use.
-struct AttackTables {
-    knight: [Bitboard; 64],
-    king: [Bitboard; 64],
+pub(crate) struct AttackTables {
+    pub(crate) knight: [Bitboard; 64],
+    pub(crate) king: [Bitboard; 64],
     /// `pawn[color][sq]`: squares attacked by a pawn of `color` on `sq`.
-    pawn: [[Bitboard; 64]; 2],
-    rook: Slider,
-    bishop: Slider,
+    pub(crate) pawn: [[Bitboard; 64]; 2],
+    pub(crate) rook: Slider,
+    pub(crate) bishop: Slider,
 }
 
 static TABLES: LazyLock<AttackTables> = LazyLock::new(|| {
@@ -263,7 +286,9 @@ static TABLES: LazyLock<AttackTables> = LazyLock::new(|| {
         pawn[0][sq] = leaper_attacks(sq as u8, &WHITE_PAWN_DELTAS);
         pawn[1][sq] = leaper_attacks(sq as u8, &BLACK_PAWN_DELTAS);
     }
-    let use_pext = bmi2_available();
+    // Keep the table layout consistent with the compiled attack path: if the
+    // build enables BMI2, pext tables are always used.
+    let use_pext = cfg!(target_feature = "bmi2") || bmi2_available();
     let rook = Slider::build(&ROOK_DIRS, 0x50_57_4E_53_54_4F_52_4D, use_pext);
     let bishop = Slider::build(&BISHOP_DIRS, 0x9E_37_79_B9_7F_4A_7C_15, use_pext);
     AttackTables {
@@ -274,6 +299,13 @@ static TABLES: LazyLock<AttackTables> = LazyLock::new(|| {
         bishop,
     }
 });
+
+/// Direct access to the initialized tables, for hot loops that would
+/// otherwise pay a `LazyLock` check per lookup.
+#[inline]
+pub(crate) fn tables() -> &'static AttackTables {
+    &TABLES
+}
 
 /// One-time table initialization; idempotent and thread safe.
 pub fn init() {
@@ -367,5 +399,34 @@ mod tests {
         assert_eq!(att.count_ones(), 4);
         assert!(att & bb(d4 + 1) != 0 && att & bb(d4 - 1) != 0);
         assert!(att & bb(d4 + 8) != 0 && att & bb(d4 - 8) != 0);
+    }
+
+    #[test]
+    fn pext_and_magic_tables_agree() {
+        // Both indexing schemes must produce identical attacks; compare them
+        // over deterministic random occupancies for every square. The magic
+        // side is indexed by hand so the test is independent of which path
+        // the build dispatches to.
+        let mut rng = Rng::new(0xDEAD_BEEF_CAFE_F00D);
+        let rook_pext = Slider::build(&ROOK_DIRS, 1, true);
+        let rook_magic = Slider::build(&ROOK_DIRS, 1, false);
+        let bishop_pext = Slider::build(&BISHOP_DIRS, 2, true);
+        let bishop_magic = Slider::build(&BISHOP_DIRS, 2, false);
+        for sq in 0..64u8 {
+            for _ in 0..64 {
+                let occ = rng.next_u64() & rng.next_u64();
+                let rook_expected = sliding_attacks(sq, occ, &ROOK_DIRS);
+                let bishop_expected = sliding_attacks(sq, occ, &BISHOP_DIRS);
+                assert_eq!(rook_pext.attacks(sq, occ), rook_expected);
+                assert_eq!(bishop_pext.attacks(sq, occ), bishop_expected);
+
+                let e = &rook_magic.entries[sq as usize];
+                let index = ((occ & e.mask).wrapping_mul(e.magic) >> e.shift) as usize;
+                assert_eq!(rook_magic.table[e.offset as usize + index], rook_expected);
+                let e = &bishop_magic.entries[sq as usize];
+                let index = ((occ & e.mask).wrapping_mul(e.magic) >> e.shift) as usize;
+                assert_eq!(bishop_magic.table[e.offset as usize + index], bishop_expected);
+            }
+        }
     }
 }

@@ -7,7 +7,7 @@ pub mod magics;
 pub mod movegen;
 
 pub use bitboard::*;
-pub use movegen::{generate_legal, perft, MoveList};
+pub use movegen::{generate_legal, generate_noisy, perft, MoveList};
 
 use crate::rng::Rng;
 use std::fmt;
@@ -203,6 +203,77 @@ fn compute_key(pos: &Position) -> u64 {
     key
 }
 
+// Compile-time leaper attack tables. These are tiny and hot in attackers_to,
+// where going through magics' lazily initialized tables would cost an atomic
+// load per lookup.
+const KNIGHT_DELTAS: [(i8, i8); 8] = [
+    (1, 2),
+    (2, 1),
+    (2, -1),
+    (1, -2),
+    (-1, -2),
+    (-2, -1),
+    (-2, 1),
+    (-1, 2),
+];
+const KING_DELTAS: [(i8, i8); 8] = [
+    (1, 0),
+    (1, 1),
+    (0, 1),
+    (-1, 1),
+    (-1, 0),
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+];
+const WHITE_PAWN_DELTAS: [(i8, i8); 2] = [(1, 1), (-1, 1)];
+const BLACK_PAWN_DELTAS: [(i8, i8); 2] = [(1, -1), (-1, -1)];
+
+const fn leaper_attacks(sq: u8, deltas: &[(i8, i8)]) -> Bitboard {
+    let file = (sq & 7) as i8;
+    let rank = (sq >> 3) as i8;
+    let mut attacks = 0u64;
+    let mut i = 0;
+    while i < deltas.len() {
+        let f = file + deltas[i].0;
+        let r = rank + deltas[i].1;
+        if f >= 0 && f < 8 && r >= 0 && r < 8 {
+            attacks |= 1u64 << ((r * 8 + f) as u8);
+        }
+        i += 1;
+    }
+    attacks
+}
+
+const fn leaper_table(deltas: &[(i8, i8)]) -> [Bitboard; 64] {
+    let mut table = [0u64; 64];
+    let mut sq = 0;
+    while sq < 64 {
+        table[sq] = leaper_attacks(sq as u8, deltas);
+        sq += 1;
+    }
+    table
+}
+
+const KNIGHT_ATTACKS: [Bitboard; 64] = leaper_table(&KNIGHT_DELTAS);
+const KING_ATTACKS: [Bitboard; 64] = leaper_table(&KING_DELTAS);
+const WHITE_PAWN_ATTACKS: [Bitboard; 64] = leaper_table(&WHITE_PAWN_DELTAS);
+const BLACK_PAWN_ATTACKS: [Bitboard; 64] = leaper_table(&BLACK_PAWN_DELTAS);
+
+/// Castling rights that survive a piece leaving or landing on a square.
+/// Any move off (or capture on) a castling home square invalidates the
+/// matching right, so make_move can update rights with two table lookups.
+const CASTLE_MASK: [u8; 64] = {
+    let mut m = [CASTLE_WK | CASTLE_WQ | CASTLE_BK | CASTLE_BQ; 64];
+    m[0] = m[0] & !CASTLE_WQ; // a1
+    m[4] = m[4] & !(CASTLE_WK | CASTLE_WQ); // e1
+    m[7] = m[7] & !CASTLE_WK; // h1
+    m[56] = m[56] & !CASTLE_BQ; // a8
+    m[60] = m[60] & !(CASTLE_BK | CASTLE_BQ); // e8
+    m[63] = m[63] & !CASTLE_BK; // h8
+    m
+};
+
 pub const STARTPOS_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
 impl Position {
@@ -299,10 +370,11 @@ impl Position {
     /// All pieces (of either color) attacking `sq` given occupancy `occ`.
     #[inline]
     pub fn attackers_to(&self, sq: u8, occ: Bitboard) -> Bitboard {
-        (magics::pawn_attacks(WHITE, sq) & self.pieces[PAWN - 1] & self.colors[BLACK])
-            | (magics::pawn_attacks(BLACK, sq) & self.pieces[PAWN - 1] & self.colors[WHITE])
-            | (magics::knight_attacks(sq) & self.pieces[KNIGHT - 1])
-            | (magics::king_attacks(sq) & self.pieces[KING - 1])
+        let s = sq as usize;
+        (WHITE_PAWN_ATTACKS[s] & self.pieces[PAWN - 1] & self.colors[BLACK])
+            | (BLACK_PAWN_ATTACKS[s] & self.pieces[PAWN - 1] & self.colors[WHITE])
+            | (KNIGHT_ATTACKS[s] & self.pieces[KNIGHT - 1])
+            | (KING_ATTACKS[s] & self.pieces[KING - 1])
             | (magics::bishop_attacks(sq, occ) & (self.pieces[BISHOP - 1] | self.pieces[QUEEN - 1]))
             | (magics::rook_attacks(sq, occ) & (self.pieces[ROOK - 1] | self.pieces[QUEEN - 1]))
     }
@@ -316,22 +388,20 @@ impl Position {
 
     #[inline]
     fn add_piece(&mut self, sq: usize, pc: u8) {
-        let pt = piece_type(pc);
-        let c = piece_color(pc);
         debug_assert_eq!(self.mailbox[sq], 0);
+        let bit = 1u64 << sq;
         self.mailbox[sq] = pc;
-        self.pieces[pt - 1] |= 1u64 << sq;
-        self.colors[c] |= 1u64 << sq;
+        self.pieces[piece_type(pc) - 1] |= bit;
+        self.colors[piece_color(pc)] |= bit;
     }
 
     #[inline]
     fn remove_piece(&mut self, sq: usize, pc: u8) {
-        let pt = piece_type(pc);
-        let c = piece_color(pc);
         debug_assert_eq!(self.mailbox[sq], pc);
+        let bit = 1u64 << sq;
         self.mailbox[sq] = 0;
-        self.pieces[pt - 1] &= !(1u64 << sq);
-        self.colors[c] &= !(1u64 << sq);
+        self.pieces[piece_type(pc) - 1] &= !bit;
+        self.colors[piece_color(pc)] &= !bit;
     }
 
     /// Plays `mv` on the board and returns the state needed to undo it.
@@ -339,7 +409,6 @@ impl Position {
         let from = mv.from() as usize;
         let to = mv.to() as usize;
         let us = self.side as usize;
-        let them = us ^ 1;
         let pc = self.mailbox[from];
         debug_assert_ne!(pc, 0, "make_move on empty square");
         let pt = piece_type(pc);
@@ -351,14 +420,14 @@ impl Position {
             halfmove: self.halfmove,
             key: self.key,
         };
+        // One deref of the lazily built tables per move instead of one per key update.
+        let z = &*ZOBRIST;
         let mut key = self.key;
 
-        if self.ep != NO_SQUARE {
-            key ^= ZOBRIST.ep[file_of(self.ep) as usize];
-        }
-        key ^= ZOBRIST.castling[self.castling as usize];
+        let from_bb = 1u64 << from;
+        let to_bb = 1u64 << to;
 
-        // Captures (including en passant).
+        // Captures (including en passant, where the victim sits behind `to`).
         let cap_sq = if pt == PAWN && to == self.ep as usize {
             if us == WHITE {
                 to - 8
@@ -371,71 +440,76 @@ impl Position {
         let cap = self.mailbox[cap_sq];
         if cap != 0 {
             undo.captured = cap;
-            self.remove_piece(cap_sq, cap);
-            key ^= ZOBRIST.pieces[zobrist_piece_index(cap)][cap_sq];
+            let cap_bb = 1u64 << cap_sq;
+            self.mailbox[cap_sq] = 0;
+            self.pieces[piece_type(cap) - 1] &= !cap_bb;
+            self.colors[piece_color(cap)] &= !cap_bb;
+            key ^= z.pieces[zobrist_piece_index(cap)][cap_sq];
         }
 
-        // Move the piece (with promotion).
-        self.remove_piece(from, pc);
-        key ^= ZOBRIST.pieces[zobrist_piece_index(pc)][from];
-        let mut new_pc = pc;
-        if pt == PAWN && mv.promo() != 0 {
-            new_pc = make_piece(us, mv.promo() as usize);
+        // Move the piece (promoting when a pawn reaches the last rank).
+        self.mailbox[from] = 0;
+        let promo = mv.promo();
+        let new_pc = if pt == PAWN && promo != 0 {
+            make_piece(us, promo as usize)
+        } else {
+            pc
+        };
+        self.mailbox[to] = new_pc;
+        if new_pc != pc {
+            self.pieces[pt - 1] &= !from_bb;
+            self.pieces[piece_type(new_pc) - 1] |= to_bb;
+        } else {
+            self.pieces[pt - 1] = (self.pieces[pt - 1] ^ from_bb) | to_bb;
         }
-        self.add_piece(to, new_pc);
-        key ^= ZOBRIST.pieces[zobrist_piece_index(new_pc)][to];
+        let c = piece_color(pc);
+        let cnew = piece_color(new_pc);
+        if c == cnew {
+            self.colors[c] = (self.colors[c] ^ from_bb) | to_bb;
+        } else {
+            self.colors[c] &= !from_bb;
+            self.colors[cnew] |= to_bb;
+        }
+        key ^= z.pieces[zobrist_piece_index(pc)][from]
+            ^ z.pieces[zobrist_piece_index(new_pc)][to];
 
-        // Castling: move the rook as well.
-        if pt == KING && (to as isize - from as isize).abs() == 2 {
+        // Castling: the rook jumps over the king.
+        if pt == KING && from.abs_diff(to) == 2 {
             let (rf, rt) = match to {
-                62 => (63, 61), // e1g1
-                58 => (56, 59), // e1c1
-                6 => (7, 5),    // e8g8
-                2 => (0, 3),    // e8c8
+                62 => (63, 61), // e8g8
+                58 => (56, 59), // e8c8
+                6 => (7, 5),    // e1g1
+                2 => (0, 3),    // e1c1
                 _ => unreachable!("illegal castling destination"),
             };
             let rook = self.mailbox[rf];
             self.remove_piece(rf, rook);
             self.add_piece(rt, rook);
-            key ^= ZOBRIST.pieces[zobrist_piece_index(rook)][rf]
-                ^ ZOBRIST.pieces[zobrist_piece_index(rook)][rt];
+            key ^= z.pieces[zobrist_piece_index(rook)][rf]
+                ^ z.pieces[zobrist_piece_index(rook)][rt];
         }
 
-        // Castling rights.
-        let mut cr = self.castling;
-        if pt == KING {
-            cr &= if us == WHITE {
-                !(CASTLE_WK | CASTLE_WQ)
-            } else {
-                !(CASTLE_BK | CASTLE_BQ)
-            };
+        // Castling rights: a move from or to a home square can only clear them.
+        let cr = self.castling & CASTLE_MASK[from] & CASTLE_MASK[to];
+        if cr != self.castling {
+            key ^= z.castling[self.castling as usize] ^ z.castling[cr as usize];
+            self.castling = cr;
         }
-        if pt == ROOK {
-            cr &= !match from {
-                0 => CASTLE_WQ,
-                7 => CASTLE_WK,
-                56 => CASTLE_BQ,
-                63 => CASTLE_BK,
-                _ => 0,
-            };
-        }
-        if cap != 0 && piece_type(cap) == ROOK {
-            cr &= !match cap_sq {
-                0 => CASTLE_WQ,
-                7 => CASTLE_WK,
-                56 => CASTLE_BQ,
-                63 => CASTLE_BK,
-                _ => 0,
-            };
-        }
-        self.castling = cr;
-        key ^= ZOBRIST.castling[cr as usize];
 
         // En passant square.
-        self.ep = NO_SQUARE;
-        if pt == PAWN && (to as isize - from as isize).abs() == 16 {
-            self.ep = ((from + to) / 2) as u8;
-            key ^= ZOBRIST.ep[file_of(self.ep) as usize];
+        let new_ep = if pt == PAWN && from.abs_diff(to) == 16 {
+            ((from + to) / 2) as u8
+        } else {
+            NO_SQUARE
+        };
+        if new_ep != self.ep {
+            if self.ep != NO_SQUARE {
+                key ^= z.ep[file_of(self.ep) as usize];
+            }
+            if new_ep != NO_SQUARE {
+                key ^= z.ep[file_of(new_ep) as usize];
+            }
+            self.ep = new_ep;
         }
 
         if pt == PAWN || cap != 0 {
@@ -443,15 +517,13 @@ impl Position {
         } else {
             self.halfmove += 1;
         }
-        if us == BLACK {
-            self.fullmove += 1;
-        }
+        self.fullmove += (us == BLACK) as u16;
         if pt == KING {
             self.kings[us] = to as u8;
         }
 
-        self.side = them as u8;
-        key ^= ZOBRIST.side;
+        self.side ^= 1;
+        key ^= z.side;
         self.key = key;
         undo
     }
@@ -460,16 +532,14 @@ impl Position {
     pub fn unmake_move(&mut self, mv: Move, undo: Undo) {
         self.side ^= 1;
         let us = self.side as usize;
-        if us == BLACK {
-            self.fullmove -= 1;
-        }
+        self.fullmove -= (us == BLACK) as u16;
         let from = mv.from() as usize;
         let to = mv.to() as usize;
         let pc = self.mailbox[to];
         let pt = piece_type(pc);
 
-        // Castling rook back.
-        if pt == KING && (to as isize - from as isize).abs() == 2 {
+        // Castling rook back to its corner.
+        if pt == KING && from.abs_diff(to) == 2 {
             let (rf, rt) = match to {
                 62 => (63, 61),
                 58 => (56, 59),
@@ -482,16 +552,30 @@ impl Position {
             self.add_piece(rf, rook);
         }
 
-        // Move the piece back (undo promotion).
-        let orig = if mv.promo() != 0 {
-            make_piece(us, PAWN)
-        } else {
-            pc
-        };
-        self.remove_piece(to, pc);
-        self.add_piece(from, orig);
+        let from_bb = 1u64 << from;
+        let to_bb = 1u64 << to;
 
-        // Restore captured piece.
+        // Move the piece back (undoing promotion).
+        let promo = mv.promo();
+        let orig = if promo != 0 { make_piece(us, PAWN) } else { pc };
+        self.mailbox[to] = 0;
+        self.mailbox[from] = orig;
+        if promo != 0 {
+            self.pieces[pt - 1] &= !to_bb;
+            self.pieces[PAWN - 1] |= from_bb;
+        } else {
+            self.pieces[pt - 1] = (self.pieces[pt - 1] ^ to_bb) | from_bb;
+        }
+        let c = piece_color(pc);
+        let corig = piece_color(orig);
+        if c == corig {
+            self.colors[c] = (self.colors[c] ^ to_bb) | from_bb;
+        } else {
+            self.colors[c] &= !to_bb;
+            self.colors[corig] |= from_bb;
+        }
+
+        // Restore captured piece (the en passant victim is behind `to`).
         if undo.captured != 0 {
             let cap_sq = if piece_type(orig) == PAWN
                 && to == undo.ep as usize
@@ -628,5 +712,60 @@ mod tests {
             pos.make_move(Move::new(from, to));
             assert_eq!(pos.key, compute_key(&pos));
         }
+    }
+
+    #[test]
+    fn const_leaper_tables_match_magics() {
+        for sq in 0..64u8 {
+            assert_eq!(KNIGHT_ATTACKS[sq as usize], magics::knight_attacks(sq));
+            assert_eq!(KING_ATTACKS[sq as usize], magics::king_attacks(sq));
+            assert_eq!(WHITE_PAWN_ATTACKS[sq as usize], magics::pawn_attacks(WHITE, sq));
+            assert_eq!(BLACK_PAWN_ATTACKS[sq as usize], magics::pawn_attacks(BLACK, sq));
+        }
+    }
+
+    #[test]
+    #[ignore = "perf micro-benchmark: cargo test --release -- --ignored --nocapture make_unmake"]
+    fn make_unmake_microbench() {
+        use std::time::Instant;
+        let fens = [
+            STARTPOS_FEN,
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+            "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1",
+        ];
+        let mut cases: Vec<(Position, Vec<Move>)> = fens
+            .iter()
+            .map(|fen| {
+                let pos = Position::from_fen(fen).unwrap();
+                let mut list = MoveList::new();
+                generate_legal(&pos, &mut list);
+                (pos, list.iter().collect())
+            })
+            .collect();
+        let originals: Vec<Position> = cases.iter().map(|(p, _)| *p).collect();
+        let reps = 20_000u64;
+        let mut pairs = 0u64;
+        let start = Instant::now();
+        for _ in 0..reps {
+            for (pos, list) in cases.iter_mut() {
+                for &mv in list.iter() {
+                    let undo = pos.make_move(mv);
+                    pos.unmake_move(mv, undo);
+                    pairs += 1;
+                }
+            }
+        }
+        let secs = start.elapsed().as_secs_f64();
+        for (i, (pos, _)) in cases.iter().enumerate() {
+            assert_eq!(*pos, originals[i], "unmake did not restore position");
+        }
+        println!(
+            "make/unmake: {pairs} pairs in {secs:.3}s = {:.2} M pairs/s",
+            pairs as f64 / secs / 1e6
+        );
     }
 }

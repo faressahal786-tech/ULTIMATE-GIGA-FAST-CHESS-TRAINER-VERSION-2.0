@@ -22,7 +22,12 @@ pub enum EngineEvent {
 }
 
 enum EngineCommand {
-    Search { pos: Position, depth: u32 },
+    Search {
+        pos: Position,
+        depth: u32,
+        /// Restricts the root moves (MultiPV / analysis); `None` = all.
+        root_moves: Option<Vec<Move>>,
+    },
     SetWeights(Option<String>),
 }
 
@@ -64,10 +69,21 @@ impl EngineSession {
     }
 
     pub fn search(&mut self, pos: Position, depth: u32) {
-        let sent = self
-            .cmd_tx
-            .as_ref()
-            .is_some_and(|tx| tx.send(EngineCommand::Search { pos, depth }).is_ok());
+        self.search_with_root(pos, depth, None);
+    }
+
+    /// Searches `pos`, but only considers `root_moves` at the root (used to
+    /// exclude the lines already reported by MultiPV analysis). `None` searches
+    /// every legal move.
+    pub fn search_with_root(&mut self, pos: Position, depth: u32, root_moves: Option<Vec<Move>>) {
+        let sent = self.cmd_tx.as_ref().is_some_and(|tx| {
+            tx.send(EngineCommand::Search {
+                pos,
+                depth,
+                root_moves,
+            })
+            .is_ok()
+        });
         if sent {
             self.pending += 1;
         }
@@ -144,11 +160,16 @@ fn run_worker(
             break;
         }
         match cmd {
-            EngineCommand::Search { mut pos, depth } => {
+            EngineCommand::Search {
+                mut pos,
+                depth,
+                root_moves,
+            } => {
                 let limits = Limits {
                     depth: Some(depth),
                     ..Limits::default()
                 };
+                searcher.set_root_moves(root_moves);
                 // An unbounded mpsc send never blocks, so reporting from the
                 // search callback cannot stall the search.
                 let result = searcher.search(&mut pos, &limits, &mut *eval, &mut |info| {
@@ -159,6 +180,7 @@ fn run_worker(
                         pv: info.pv.clone(),
                     });
                 });
+                searcher.set_root_moves(None);
                 let _ = evt_tx.send(EngineEvent::BestMove(result.best_move));
             }
             EngineCommand::SetWeights(weights) => match build_evaluator(&weights) {
@@ -260,6 +282,16 @@ mod tests {
             started.elapsed()
         );
         assert!(!session.is_searching());
+    }
+
+    #[test]
+    fn root_moves_restrict_the_search() {
+        let mut session = EngineSession::new(None, 16);
+        let pos = Position::startpos();
+        let only = vec![Move::new(12, 28)]; // e2e4
+        session.search_with_root(pos, 3, Some(only.clone()));
+        let best = wait_for_bestmove(&mut session);
+        assert_eq!(best, only[0], "the only root move must be returned");
     }
 
     #[test]

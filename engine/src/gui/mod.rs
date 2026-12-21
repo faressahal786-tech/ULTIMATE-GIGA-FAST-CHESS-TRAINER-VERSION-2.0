@@ -9,6 +9,7 @@ pub mod engine_session;
 pub mod game;
 pub mod pieces;
 pub mod settings;
+pub mod training;
 
 pub use app::ChessApp;
 

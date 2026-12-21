@@ -86,6 +86,75 @@ impl Difficulty {
     }
 }
 
+/// Clock presets offered in the GUI.
+///
+/// The name is `minutes+increment`, e.g. `3+2` = 3 minutes each plus 2
+/// seconds per move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeControl {
+    Unlimited,
+    ThreePlusTwo,
+    FivePlusZero,
+    TenPlusZero,
+}
+
+impl TimeControl {
+    /// Every preset, in display order.
+    pub const PRESETS: [TimeControl; 4] = [
+        TimeControl::Unlimited,
+        TimeControl::ThreePlusTwo,
+        TimeControl::FivePlusZero,
+        TimeControl::TenPlusZero,
+    ];
+
+    /// Human-readable name shown in the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            TimeControl::Unlimited => "Unlimited",
+            TimeControl::ThreePlusTwo => "3+2",
+            TimeControl::FivePlusZero => "5+0",
+            TimeControl::TenPlusZero => "10+0",
+        }
+    }
+
+    /// Stable lowercase name used in the settings file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TimeControl::Unlimited => "unlimited",
+            TimeControl::ThreePlusTwo => "3+2",
+            TimeControl::FivePlusZero => "5+0",
+            TimeControl::TenPlusZero => "10+0",
+        }
+    }
+
+    /// Parses the settings-file name (case-insensitive, tolerant of spaces).
+    pub fn parse(text: &str) -> Option<TimeControl> {
+        let lowered = text.trim().to_ascii_lowercase();
+        TimeControl::PRESETS
+            .into_iter()
+            .find(|control| control.as_str() == lowered.as_str() || control.label().to_ascii_lowercase() == lowered)
+    }
+
+    /// Starting time in seconds per side, `None` when the clock is off.
+    pub fn initial_secs(self) -> Option<f64> {
+        match self {
+            TimeControl::Unlimited => None,
+            TimeControl::ThreePlusTwo => Some(180.0),
+            TimeControl::FivePlusZero => Some(300.0),
+            TimeControl::TenPlusZero => Some(600.0),
+        }
+    }
+
+    /// Seconds added to a player's clock after each move.
+    pub fn increment_secs(self) -> f64 {
+        match self {
+            TimeControl::Unlimited => 0.0,
+            TimeControl::ThreePlusTwo => 2.0,
+            TimeControl::FivePlusZero | TimeControl::TenPlusZero => 0.0,
+        }
+    }
+}
+
 /// Everything the GUI remembers between runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -100,6 +169,10 @@ pub struct Settings {
     pub help_seen: bool,
     /// Board orientation at the end of the last session.
     pub flipped: bool,
+    /// Clock preset of the last game.
+    pub time_control: TimeControl,
+    /// The opening book is switched on.
+    pub book: bool,
 }
 
 impl Default for Settings {
@@ -111,6 +184,8 @@ impl Default for Settings {
             player_side: PlayerSide::White,
             help_seen: false,
             flipped: false,
+            time_control: TimeControl::Unlimited,
+            book: false,
         }
     }
 }
@@ -171,6 +246,8 @@ impl Settings {
         );
         let _ = writeln!(out, "help_seen={}", self.help_seen);
         let _ = writeln!(out, "flipped={}", self.flipped);
+        let _ = writeln!(out, "time_control={}", self.time_control.as_str());
+        let _ = writeln!(out, "opening_book={}", self.book);
         out
     }
 
@@ -218,6 +295,16 @@ impl Settings {
                         self.flipped = flipped;
                     }
                 }
+                "time_control" => {
+                    if let Some(control) = TimeControl::parse(value) {
+                        self.time_control = control;
+                    }
+                }
+                "opening_book" => {
+                    if let Ok(book) = value.parse::<bool>() {
+                        self.book = book;
+                    }
+                }
                 _ => {}
             }
         }
@@ -245,6 +332,8 @@ mod tests {
         assert_eq!(settings.player_side, PlayerSide::White);
         assert!(!settings.help_seen);
         assert!(!settings.flipped);
+        assert_eq!(settings.time_control, TimeControl::Unlimited);
+        assert!(!settings.book);
     }
 
     #[test]
@@ -257,6 +346,8 @@ mod tests {
             player_side: PlayerSide::Black,
             help_seen: true,
             flipped: true,
+            time_control: TimeControl::ThreePlusTwo,
+            book: true,
         };
         original.save_to(&path).expect("save");
         let loaded = Settings::load_from(&path);
@@ -334,5 +425,40 @@ mod tests {
         }
         assert_eq!(Difficulty::parse("  EXPERT "), Some(Difficulty::Expert));
         assert_eq!(Difficulty::parse("grandmaster"), None);
+    }
+
+    #[test]
+    fn time_control_names_roundtrip() {
+        for control in TimeControl::PRESETS {
+            assert_eq!(TimeControl::parse(control.as_str()), Some(control));
+            assert_eq!(TimeControl::parse(control.label()), Some(control));
+            assert!(!control.label().is_empty());
+        }
+        assert_eq!(TimeControl::parse(" 5+0 "), Some(TimeControl::FivePlusZero));
+        assert_eq!(TimeControl::parse("bullet"), None);
+    }
+
+    #[test]
+    fn time_control_clocks() {
+        assert_eq!(TimeControl::Unlimited.initial_secs(), None);
+        assert_eq!(TimeControl::Unlimited.increment_secs(), 0.0);
+        assert_eq!(TimeControl::ThreePlusTwo.initial_secs(), Some(180.0));
+        assert_eq!(TimeControl::ThreePlusTwo.increment_secs(), 2.0);
+        assert_eq!(TimeControl::FivePlusZero.initial_secs(), Some(300.0));
+        assert_eq!(TimeControl::FivePlusZero.increment_secs(), 0.0);
+        assert_eq!(TimeControl::TenPlusZero.initial_secs(), Some(600.0));
+    }
+
+    #[test]
+    fn new_settings_keys_are_parsed_and_written() {
+        let path = temp_path("new-keys");
+        std::fs::write(&path, "time_control=10+0\nopening_book=true\n").unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.time_control, TimeControl::TenPlusZero);
+        assert!(loaded.book);
+        let text = loaded.to_text();
+        assert!(text.contains("time_control=10+0"), "{text}");
+        assert!(text.contains("opening_book=true"), "{text}");
+        let _ = std::fs::remove_file(&path);
     }
 }

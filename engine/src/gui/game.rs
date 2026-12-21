@@ -2,8 +2,8 @@
 //! undo, flip and status detection.
 
 use crate::board::{
-    file_of, generate_legal, piece_color, piece_type, Move, MoveList, Position, BISHOP, KNIGHT,
-    PAWN, QUEEN, ROOK,
+    file_of, generate_legal, piece_color, piece_type, Move, MoveList, Position, BISHOP, KING,
+    KNIGHT, PAWN, QUEEN, ROOK,
 };
 use crate::san;
 
@@ -26,6 +26,8 @@ pub struct Game {
     pos: Position,
     /// Position before each played move, paired with the move itself.
     history: Vec<(Position, Move)>,
+    /// Moves taken back by `undo_to_player`, newest last, replayed by `redo`.
+    redo: Vec<(Position, Move)>,
     player_white: bool,
     flipped: bool,
     /// Zobrist key of every position reached so far (index 0 = initial),
@@ -39,6 +41,7 @@ impl Game {
         Game {
             pos,
             history: Vec::new(),
+            redo: Vec::new(),
             player_white: player == PlayerSide::White,
             flipped: player == PlayerSide::Black,
             keys: vec![pos.key],
@@ -51,6 +54,7 @@ impl Game {
             keys: vec![pos.key],
             pos,
             history: Vec::new(),
+            redo: Vec::new(),
             player_white,
             flipped: !player_white,
         }
@@ -137,9 +141,10 @@ impl Game {
     /// move, not to the intermediate engine-to-move position.
     pub fn undo_to_player(&mut self) {
         let mut undone = 0;
-        while let Some((prev, _)) = self.history.pop() {
+        while let Some((prev, mv)) = self.history.pop() {
             self.keys.pop();
             self.pos = prev;
+            self.redo.push((prev, mv));
             undone += 1;
             if undone >= 2 && self.player_turn() {
                 break;
@@ -294,7 +299,59 @@ impl Game {
         }
     }
 
+    /// Imports a PGN game (headers and movetext, optional FEN header).
+    pub fn from_pgn(pgn: &str) -> Result<Game, String> {
+        let (headers, movetext) = split_pgn(pgn);
+        let mut pos = Position::startpos();
+        for (name, value) in &headers {
+            if name.eq_ignore_ascii_case("FEN") {
+                pos = Position::from_fen(value)
+                    .map_err(|e| format!("invalid FEN header \"{value}\": {e}"))?;
+            }
+        }
+
+        // A PGN import is always played from White's point of view.
+        let mut game = Game::from_position(pos, true);
+        for raw in tokenize_movetext(&movetext) {
+            let token = strip_move_number(&raw);
+            if token.is_empty() {
+                continue;
+            }
+            if is_result_token(token) {
+                break;
+            }
+            let mv = move_from_token(&game.pos, token).map_err(|e| {
+                format!(
+                    "{e} at move {}{}",
+                    game.pos.fullmove,
+                    if game.pos.side_to_move() == 0 { "." } else { "..." }
+                )
+            })?;
+            game.apply(mv);
+        }
+        Ok(game)
+    }
+
+    /// Redoes the last undone move, if any.
+    pub fn redo(&mut self) -> bool {
+        let (prev, mv) = match self.redo.pop() {
+            Some(entry) => entry,
+            None => return false,
+        };
+        self.pos = prev;
+        self.history.push((prev, mv));
+        self.pos.make_move(mv);
+        self.keys.push(self.pos.key);
+        true
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     fn apply(&mut self, mv: Move) {
+        // A new move invalidates everything that could have been redone.
+        self.redo.clear();
         self.history.push((self.pos, mv));
         self.pos.make_move(mv);
         self.keys.push(self.pos.key);
@@ -309,5 +366,307 @@ impl Game {
         let minors =
             p.pieces[KNIGHT - 1].count_ones() + p.pieces[BISHOP - 1].count_ones();
         minors <= 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PGN import helpers
+// ---------------------------------------------------------------------------
+
+/// Splits a PGN document into its header tags and the raw movetext.
+fn split_pgn(pgn: &str) -> (Vec<(String, String)>, String) {
+    let pgn = pgn.trim_start_matches('\u{feff}');
+    let mut headers = Vec::new();
+    let mut movetext = String::new();
+    for line in pgn.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            if let Some(tag) = parse_tag(trimmed) {
+                headers.push(tag);
+                continue;
+            }
+        }
+        // PGN escape lines start with '%' and are ignored completely.
+        if trimmed.starts_with('%') {
+            continue;
+        }
+        movetext.push_str(line);
+        movetext.push('\n');
+    }
+    (headers, movetext)
+}
+
+/// Parses `[Name "value"]`, unescaping `\"` and `\\`. Returns None when the
+/// line is not a tag pair.
+fn parse_tag(line: &str) -> Option<(String, String)> {
+    let inner = line.strip_prefix('[')?.strip_suffix(']')?.trim();
+    let split = inner.find(char::is_whitespace)?;
+    let name = inner[..split].to_string();
+    let rest = inner[split..].trim_start().strip_prefix('"')?;
+    let mut value = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => value.push(chars.next()?),
+            '"' => return Some((name, value)),
+            c => value.push(c),
+        }
+    }
+    None
+}
+
+/// Movetext tokens with comments `{...}`, variations `(...)`, NAGs `$n` and
+/// `;` line comments removed.
+fn tokenize_movetext(text: &str) -> Vec<String> {
+    fn flush(current: &mut String, tokens: &mut Vec<String>) {
+        let token = current.trim();
+        if !token.is_empty() {
+            tokens.push(token.to_string());
+        }
+        current.clear();
+    }
+
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut brace_depth = 0u32;
+    let mut paren_depth = 0u32;
+    let mut line_comment = false;
+    let mut chars = text.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if line_comment {
+            if c == '\n' {
+                line_comment = false;
+            }
+            continue;
+        }
+        if brace_depth > 0 {
+            match c {
+                '{' => brace_depth += 1,
+                '}' => brace_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        if paren_depth > 0 {
+            match c {
+                // Comments may appear inside variations; the brace guard
+                // above keeps their contents from closing the variation.
+                '{' => brace_depth = 1,
+                '(' => paren_depth += 1,
+                ')' => paren_depth -= 1,
+                ';' => line_comment = true,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '{' => {
+                flush(&mut current, &mut tokens);
+                brace_depth = 1;
+            }
+            '(' => {
+                flush(&mut current, &mut tokens);
+                paren_depth = 1;
+            }
+            ';' => {
+                flush(&mut current, &mut tokens);
+                line_comment = true;
+            }
+            '$' => {
+                flush(&mut current, &mut tokens);
+                while matches!(chars.peek(), Some(d) if d.is_ascii_digit()) {
+                    chars.next();
+                }
+            }
+            ')' | '}' => {}
+            c if c.is_whitespace() => flush(&mut current, &mut tokens),
+            c => current.push(c),
+        }
+    }
+    flush(&mut current, &mut tokens);
+    tokens
+}
+
+/// Removes a PGN move-number prefix (`12.`, `12...`, `...`) from a token.
+fn strip_move_number(token: &str) -> &str {
+    let bytes = token.as_bytes();
+    let mut digits = 0;
+    while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+        digits += 1;
+    }
+    let mut dots = digits;
+    while dots < bytes.len() && bytes[dots] == b'.' {
+        dots += 1;
+    }
+    if dots > digits {
+        &token[dots..]
+    } else {
+        token
+    }
+}
+
+fn is_result_token(token: &str) -> bool {
+    matches!(token, "1-0" | "0-1" | "1/2-1/2" | "1/2" | "*")
+}
+
+/// SAN without decorations: drops `!`, `?`, `+`, `#` and `e.p.` suffixes,
+/// turns castling zeros into `O`s and normalizes promotions (`e8Q` -> `e8=Q`).
+fn normalize_san(token: &str) -> String {
+    let mut san = token.trim();
+    if let Some(stripped) = san.strip_suffix("e.p.") {
+        san = stripped.trim_end();
+    }
+    let mut san = san
+        .trim_end_matches(|c: char| matches!(c, '+' | '#' | '!' | '?'))
+        .replace('0', "O");
+    if let Some(last) = san.chars().last() {
+        if matches!(last, 'N' | 'B' | 'R' | 'Q') && san.len() >= 2 {
+            let prev = san.as_bytes()[san.len() - 2];
+            if prev.is_ascii_digit() {
+                san.insert(san.len() - 1, '=');
+            }
+        }
+    }
+    san
+}
+
+/// Square index of a name like `e4`, or None when it is not a square.
+fn square_from_name(name: &str) -> Option<u8> {
+    let bytes = name.as_bytes();
+    if bytes.len() != 2
+        || !(b'a'..=b'h').contains(&bytes[0])
+        || !(b'1'..=b'8').contains(&bytes[1])
+    {
+        return None;
+    }
+    Some((bytes[0] - b'a') + 8 * (bytes[1] - b'1'))
+}
+
+/// Parses a UCI move (`e2e4`, `e7e8q`) into (from, to, promotion piece).
+fn parse_uci(token: &str) -> Option<(u8, u8, u8)> {
+    if !token.is_ascii() {
+        return None;
+    }
+    let bytes = token.as_bytes();
+    if bytes.len() != 4 && bytes.len() != 5 {
+        return None;
+    }
+    let from = square_from_name(&token[0..2])?;
+    let to = square_from_name(&token[2..4])?;
+    let promo = if bytes.len() == 5 {
+        match bytes[4].to_ascii_lowercase() {
+            b'n' => KNIGHT as u8,
+            b'b' => BISHOP as u8,
+            b'r' => ROOK as u8,
+            b'q' => QUEEN as u8,
+            _ => return None,
+        }
+    } else {
+        0
+    };
+    Some((from, to, promo))
+}
+
+/// Splits a normalized SAN promotion suffix off the move core.
+fn split_promotion(san: &str) -> (&str, u8) {
+    for (suffix, piece) in [("=Q", QUEEN), ("=R", ROOK), ("=B", BISHOP), ("=N", KNIGHT)] {
+        if let Some(core) = san.strip_suffix(suffix) {
+            return (core, piece as u8);
+        }
+    }
+    (san, 0)
+}
+
+/// Legal moves that fit a SAN token ignoring disambiguation (used when the
+/// strict `move_to_san` comparison found nothing).
+fn lenient_matches(pos: &Position, legal: &[Move], san: &str) -> Vec<Move> {
+    if san.starts_with("O-O") {
+        let queenside = san.starts_with("O-O-O");
+        return legal
+            .iter()
+            .copied()
+            .filter(|mv| {
+                piece_type(pos.piece_at(mv.from())) == KING
+                    && (mv.to() as i32 - mv.from() as i32).abs() == 2
+                    && (mv.to() < mv.from()) == queenside
+            })
+            .collect();
+    }
+
+    let (core, promo) = split_promotion(san);
+    if !core.is_ascii() || core.len() < 2 {
+        return Vec::new();
+    }
+    let to = match square_from_name(&core[core.len() - 2..]) {
+        Some(to) => to,
+        None => return Vec::new(),
+    };
+    let piece = match core.as_bytes()[0] {
+        b'N' => KNIGHT,
+        b'B' => BISHOP,
+        b'R' => ROOK,
+        b'Q' => QUEEN,
+        b'K' => KING,
+        _ => PAWN,
+    };
+    let capture = core.contains('x');
+    legal
+        .iter()
+        .copied()
+        .filter(|&mv| {
+            if piece_type(pos.piece_at(mv.from())) != piece || mv.to() != to {
+                return false;
+            }
+            if promo != 0 && mv.promo() != promo {
+                return false;
+            }
+            let captures = pos.piece_at(mv.to()) != 0
+                || (piece == PAWN
+                    && mv.to() == pos.ep
+                    && file_of(mv.from()) != file_of(mv.to()));
+            captures == capture
+        })
+        .collect()
+}
+
+/// Resolves one PGN move token (SAN, or UCI when it looks like one).
+fn move_from_token(pos: &Position, token: &str) -> Result<Move, String> {
+    let mut list = MoveList::new();
+    generate_legal(pos, &mut list);
+    let legal: Vec<Move> = list.iter().collect();
+
+    let target = normalize_san(token);
+    let exact: Vec<Move> = legal
+        .iter()
+        .copied()
+        .filter(|&mv| normalize_san(&san::move_to_san(pos, mv)) == target)
+        .collect();
+    match exact.len() {
+        1 => return Ok(exact[0]),
+        n if n > 1 => return Err(format!("ambiguous move '{token}'")),
+        _ => {}
+    }
+
+    if let Some((from, to, promo)) = parse_uci(token) {
+        let matches: Vec<Move> = legal
+            .iter()
+            .copied()
+            .filter(|mv| {
+                mv.from() == from && mv.to() == to && (promo == 0 || mv.promo() == promo)
+            })
+            .collect();
+        match matches.len() {
+            1 => return Ok(matches[0]),
+            n if n > 1 => return Err(format!("ambiguous move '{token}'")),
+            _ => {}
+        }
+    }
+
+    let lenient = lenient_matches(pos, &legal, &target);
+    match lenient.len() {
+        1 => Ok(lenient[0]),
+        n if n > 1 => Err(format!("ambiguous move '{token}'")),
+        _ => Err(format!("illegal move '{token}'")),
     }
 }

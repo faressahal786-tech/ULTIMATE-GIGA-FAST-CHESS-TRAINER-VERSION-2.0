@@ -1,6 +1,6 @@
 //! Search behaviour tests: mates, stalemate, and move legality invariants.
 
-use pawnstorm_engine::board::{generate_legal, MoveList, Position};
+use pawnstorm_engine::board::{generate_legal, Move, MoveList, Position};
 use pawnstorm_engine::eval::ClassicalEval;
 use pawnstorm_engine::rng::Rng;
 use pawnstorm_engine::search::tt::{MATE_SCORE, MATE_THRESHOLD};
@@ -132,4 +132,36 @@ fn mate_score_is_distance_adjusted() {
     let (_, score, _) = search("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1", 2);
     assert!(score >= MATE_SCORE - 2, "score {score}");
     assert!(score <= MATE_SCORE);
+}
+
+#[test]
+fn root_move_restriction_limits_the_search() {
+    let mut pos = Position::startpos();
+    let mut searcher = Searcher::new(8);
+    let mut eval = ClassicalEval;
+    let e2e4 = Move::new(12, 28); // e2e4
+    searcher.set_root_moves(Some(vec![e2e4]));
+    let result = searcher.search(
+        &mut pos,
+        &Limits {
+            depth: Some(4),
+            ..Default::default()
+        },
+        &mut eval,
+        &mut |_| {},
+    );
+    assert_eq!(result.best_move, e2e4);
+    assert_eq!(result.pv.first().copied(), Some(e2e4));
+    // The restriction persists only while set; clearing it restores all moves.
+    searcher.set_root_moves(None);
+    let result = searcher.search(
+        &mut pos,
+        &Limits {
+            depth: Some(3),
+            ..Default::default()
+        },
+        &mut eval,
+        &mut |_| {},
+    );
+    assert!(!result.best_move.is_none());
 }

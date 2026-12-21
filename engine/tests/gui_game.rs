@@ -131,3 +131,47 @@ fn black_player_starts_flipped() {
     game.flip();
     assert!(!game.flipped());
 }
+
+#[test]
+fn undo_then_redo_replays_moves_in_order() {
+    let mut game = Game::new(PlayerSide::White);
+    game.try_play(E2, E4);
+    game.push_move(Move::new(E7, E5));
+    let after_two = game.position().to_fen();
+
+    assert!(!game.can_redo());
+    game.undo_to_player();
+    assert!(game.can_redo());
+    assert_eq!(game.position().to_fen(), Position::startpos().to_fen());
+
+    assert!(game.redo()); // 1. e4
+    assert_eq!(game.history_san(), ["e4"]);
+    assert!(game.redo()); // 1... e5
+    assert_eq!(game.history_san(), ["e4", "e5"]);
+    assert_eq!(game.position().to_fen(), after_two);
+    assert!(!game.can_redo());
+    assert!(!game.redo());
+}
+
+#[test]
+fn a_new_move_clears_the_redo_stack() {
+    let mut game = Game::new(PlayerSide::White);
+    game.try_play(E2, E4);
+    game.push_move(Move::new(E7, E5));
+    game.undo_to_player();
+    assert!(game.can_redo());
+
+    game.try_play(E2, E4);
+
+    assert!(!game.can_redo());
+    assert!(!game.redo());
+    assert_eq!(game.history_san(), ["e4"]);
+}
+
+#[test]
+fn pgn_import_sets_up_a_white_player() {
+    let game = Game::from_pgn("1. e4 e5 2. Nf3").expect("valid PGN");
+    assert!(!game.flipped());
+    assert_eq!(game.history_san(), ["e4", "e5", "Nf3"]);
+    assert!(!game.player_turn()); // black is to move after three plies
+}

@@ -6,20 +6,30 @@
 //! checks are verified on the resulting occupancy and castling requires an
 //! unattacked path.
 //!
-//! `perft` recursively makes and unmakes legal moves, counting leaves.
+//! `generate_noisy` emits exactly the legal captures and promotions (the
+//! quiescence counterpart of `generate_legal`, including evasions that are
+//! captures or promotions when in check), and `perft` recursively makes and
+//! unmakes legal moves, counting leaves.
 
-use super::bitboard::{bb, count, lsb, pop_lsb, rank_of, Bitboard};
+use super::bitboard::{bb, lsb, pop_lsb, rank_of, Bitboard, FILE_A, FILE_H, RANK_1, RANK_8};
 use super::magics;
 use super::{
     make_piece, piece_color, piece_type, Move, Position, BISHOP, BLACK, CASTLE_BK, CASTLE_BQ,
     CASTLE_WK, CASTLE_WQ, KING, KNIGHT, NO_SQUARE, PAWN, QUEEN, ROOK, WHITE,
 };
+use std::mem::MaybeUninit;
 
 pub const MAX_MOVES: usize = 256;
 
+const RANK_3: Bitboard = 0xFF << 16;
+const RANK_6: Bitboard = 0xFF << 40;
+
 /// Fixed-capacity move list (no heap allocation in the search hot path).
+///
+/// Entries past `len` stay uninitialized, which keeps `MoveList::new` free of
+/// a 512-byte memset on every node.
 pub struct MoveList {
-    moves: [Move; MAX_MOVES],
+    moves: [MaybeUninit<Move>; MAX_MOVES],
     len: usize,
 }
 
@@ -27,7 +37,7 @@ impl MoveList {
     #[inline]
     pub fn new() -> MoveList {
         MoveList {
-            moves: [Move::NONE; MAX_MOVES],
+            moves: [MaybeUninit::uninit(); MAX_MOVES],
             len: 0,
         }
     }
@@ -35,8 +45,10 @@ impl MoveList {
     #[inline]
     pub fn push(&mut self, mv: Move) {
         debug_assert!(self.len < MAX_MOVES);
-        self.moves[self.len] = mv;
-        self.len += 1;
+        if self.len < MAX_MOVES {
+            self.moves[self.len].write(mv);
+            self.len += 1;
+        }
     }
 
     #[inline]
@@ -51,32 +63,61 @@ impl MoveList {
 
     #[inline]
     pub fn get(&self, i: usize) -> Move {
-        self.moves[i]
+        if i < self.len {
+            // SAFETY: the first `len` entries are initialized.
+            unsafe { self.moves.get_unchecked(i).assume_init() }
+        } else {
+            Move::NONE
+        }
+    }
+
+    /// Like `get`, but the caller guarantees `i < len`.
+    #[inline]
+    fn get_unchecked(&self, i: usize) -> Move {
+        debug_assert!(i < self.len);
+        // SAFETY: the caller guarantees i < len and the first len entries are
+        // initialized.
+        unsafe { self.moves.get_unchecked(i).assume_init() }
     }
 
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = Move> + '_ {
-        self.moves[..self.len].iter().copied()
+        // SAFETY: only the first `len` entries are ever handed out.
+        self.moves[..self.len].iter().map(|m| unsafe { m.assume_init() })
     }
 
     #[inline]
     pub fn contains(&self, mv: Move) -> bool {
-        self.moves[..self.len].contains(&mv)
+        (0..self.len).any(|i| self.get_unchecked(i) == mv)
     }
 
     /// Swaps the move at `i` with the best move found by `score` (selection sort step).
     #[inline]
     pub fn pick_best<F: Fn(Move) -> i32>(&mut self, i: usize, score: F) {
         let mut best = i;
-        let mut best_score = score(self.moves[i]);
+        let mut best_score = score(self.get_unchecked(i));
         for j in i + 1..self.len {
-            let s = score(self.moves[j]);
+            let s = score(self.get_unchecked(j));
             if s > best_score {
                 best = j;
                 best_score = s;
             }
         }
         self.moves.swap(i, best);
+    }
+
+    /// Keeps only the moves for which `keep` returns true.
+    #[inline]
+    pub fn retain<F: FnMut(Move) -> bool>(&mut self, mut keep: F) {
+        let mut n = 0;
+        for i in 0..self.len {
+            let mv = self.get_unchecked(i);
+            if keep(mv) {
+                self.moves[n].write(mv);
+                n += 1;
+            }
+        }
+        self.len = n;
     }
 }
 
@@ -88,6 +129,7 @@ impl Default for MoveList {
 
 /// Squares strictly between `a` and `b` when they share a rank, file or
 /// diagonal (empty otherwise).
+#[inline]
 fn between(a: u8, b: u8) -> Bitboard {
     let (fa, ra) = ((a & 7) as i8, (a >> 3) as i8);
     let (fb, rb) = ((b & 7) as i8, (b >> 3) as i8);
@@ -106,13 +148,59 @@ fn between(a: u8, b: u8) -> Bitboard {
     mask
 }
 
-/// True when castling `mv` is fully legal: rights, rook and empty path,
-/// king not in check and not passing through or landing on an attacked square.
-fn castling_legal(pos: &Position, mv: Move) -> bool {
+/// All squares attacked by `them`, with sliding attacks resolved against
+/// `occ`. Used to derive king safety once per position.
+#[inline]
+fn attacks_by(
+    t: &magics::AttackTables,
+    pos: &Position,
+    them: usize,
+    occ: Bitboard,
+) -> Bitboard {
+    let their = pos.colors[them];
+    let pawns = pos.pieces[PAWN - 1] & their;
+    let mut att = if them == WHITE {
+        ((pawns & !FILE_H) << 9) | ((pawns & !FILE_A) << 7)
+    } else {
+        ((pawns & !FILE_A) >> 9) | ((pawns & !FILE_H) >> 7)
+    };
+    let mut pieces = pos.pieces[KNIGHT - 1] & their;
+    while pieces != 0 {
+        att |= t.knight[(pop_lsb(&mut pieces) & 63) as usize];
+    }
+    att |= t.king[(pos.kings[them] & 63) as usize];
+    pieces = (pos.pieces[BISHOP - 1] | pos.pieces[QUEEN - 1]) & their;
+    while pieces != 0 {
+        att |= t.bishop.attacks(pop_lsb(&mut pieces), occ);
+    }
+    pieces = (pos.pieces[ROOK - 1] | pos.pieces[QUEEN - 1]) & their;
+    while pieces != 0 {
+        att |= t.rook.attacks(pop_lsb(&mut pieces), occ);
+    }
+    att
+}
+
+/// All pieces of either color attacking `sq` given occupancy `occ`.
+#[inline]
+fn attackers_to(t: &magics::AttackTables, pos: &Position, sq: u8, occ: Bitboard) -> Bitboard {
+    let s = (sq & 63) as usize;
+    (t.pawn[WHITE][s] & pos.pieces[PAWN - 1] & pos.colors[BLACK])
+        | (t.pawn[BLACK][s] & pos.pieces[PAWN - 1] & pos.colors[WHITE])
+        | (t.knight[s] & pos.pieces[KNIGHT - 1])
+        | (t.king[s] & pos.pieces[KING - 1])
+        | (t.bishop.attacks(sq, occ) & (pos.pieces[BISHOP - 1] | pos.pieces[QUEEN - 1]))
+        | (t.rook.attacks(sq, occ) & (pos.pieces[ROOK - 1] | pos.pieces[QUEEN - 1]))
+}
+
+/// True when castling `mv` is fully legal: rights, rook and empty path, king
+/// not in check and not passing through or landing on an attacked square.
+/// `danger` is the enemy attack map with the king lifted off its square.
+#[inline]
+fn castling_legal(pos: &Position, mv: Move, danger: Bitboard) -> bool {
     let us = pos.side as usize;
     let from = mv.from();
     let to = mv.to();
-    if from != pos.kings[us] || pos.king_attacked(us) {
+    if from != pos.kings[us] || danger & bb(from) != 0 {
         return false;
     }
     let (right, rook_sq, transit, empties): (u8, u8, u8, &[u8]) = match (us, to) {
@@ -128,25 +216,31 @@ fn castling_legal(pos: &Position, mv: Move) -> bool {
     {
         return false;
     }
-    // The king leaves `from`, so test attacks with it removed from occupancy.
-    let occ = pos.occupancy() ^ bb(from);
-    let them = pos.colors[us ^ 1];
-    pos.attackers_to(transit, occ) & them == 0 && pos.attackers_to(to, occ) & them == 0
+    danger & (bb(transit) | bb(to)) == 0
 }
 
 /// True when the en-passant capture `from -> to` leaves our king safe.
+///
+/// Both the moving pawn and the captured pawn leave the board, which can open
+/// a rank, file or diagonal onto our king. The resulting occupancy is applied
+/// directly; the captured pawn is also removed from the enemy occupancy
+/// because leaper attacks depend on piece locations, not on occupancy.
+#[inline]
 fn en_passant_legal(pos: &Position, from: u8, to: u8) -> bool {
-    // Both the moving pawn and the captured pawn leave the board, which can
-    // open a rank, file or diagonal onto our king. Making the move on a copy
-    // and asking the board is the exact way to check it (leaper attacks do
-    // not depend on occupancy, so a hand-built occupancy is not enough).
     let us = pos.side as usize;
-    let mv = Move::new(from, to);
-    let mut copy = *pos;
-    let undo = copy.make_move(mv);
-    let legal = !copy.king_attacked(us);
-    copy.unmake_move(mv, undo);
-    legal
+    let them = us ^ 1;
+    let ksq = pos.kings[us];
+    let cap_sq = if us == WHITE { to - 8 } else { to + 8 };
+    let occ = (pos.occupancy() ^ bb(from) ^ bb(cap_sq)) | bb(to);
+    let their = pos.colors[them] ^ bb(cap_sq);
+    let t = magics::tables();
+    let k = (ksq & 63) as usize;
+    let attackers = (t.pawn[us][k] & pos.pieces[PAWN - 1] & their)
+        | (t.knight[k] & pos.pieces[KNIGHT - 1])
+        | (t.king[k] & pos.pieces[KING - 1])
+        | (t.bishop.attacks(ksq, occ) & (pos.pieces[BISHOP - 1] | pos.pieces[QUEEN - 1]))
+        | (t.rook.attacks(ksq, occ) & (pos.pieces[ROOK - 1] | pos.pieces[QUEEN - 1]));
+    attackers & their == 0
 }
 
 #[inline]
@@ -160,102 +254,227 @@ fn push_pawn_move(list: &mut MoveList, from: u8, to: u8) {
     }
 }
 
+/// Pin lines for the pinned pieces of one side. A piece can be pinned once
+/// and pins lie on the eight king rays, so eight entries always suffice.
+const MAX_PINS: usize = 8;
+
+struct Pins {
+    squares: [u8; MAX_PINS],
+    lines: [Bitboard; MAX_PINS],
+    len: usize,
+}
+
+impl Pins {
+    #[inline]
+    fn new() -> Pins {
+        Pins {
+            squares: [0; MAX_PINS],
+            lines: [0; MAX_PINS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, sq: u8, line: Bitboard) {
+        debug_assert!(self.len < MAX_PINS);
+        self.squares[self.len] = sq;
+        self.lines[self.len] = line;
+        self.len += 1;
+    }
+
+    /// The pin line of `sq` (only called for pinned squares).
+    #[inline]
+    fn line(&self, sq: u8) -> Bitboard {
+        let mut i = 0;
+        while i < self.len {
+            if self.squares[i] == sq {
+                return self.lines[i];
+            }
+            i += 1;
+        }
+        debug_assert!(false, "line() on an unpinned square");
+        0
+    }
+}
+
 /// Generates all legal moves for the side to move.
 pub fn generate_legal(pos: &Position, list: &mut MoveList) {
+    generate::<false>(pos, list);
+}
+
+/// Generates legal captures and promotions only (quiescence search). This is
+/// exactly `generate_legal` filtered to `is_capture || promo != 0`, including
+/// in check (where only capture/promotion evasions are emitted).
+pub fn generate_noisy(pos: &Position, list: &mut MoveList) {
+    generate::<true>(pos, list);
+}
+
+/// Shared generator; `NOISY` restricts the output to captures and promotions.
+#[inline(always)]
+fn generate<const NOISY: bool>(pos: &Position, list: &mut MoveList) {
     let us = pos.side as usize;
     let them = us ^ 1;
     let ksq = pos.kings[us];
     let occ = pos.occupancy();
     let our = pos.colors[us];
     let their = pos.colors[them];
-    let checkers = pos.attackers_to(ksq, occ) & their;
+    let t = magics::tables();
 
-    // King moves: the destination must not be attacked once the king has left
-    // `ksq` (a slider behind the king would otherwise look blocked).
-    let occ_no_king = occ ^ bb(ksq);
-    let mut targets = magics::king_attacks(ksq) & !our;
-    while targets != 0 {
-        let to = pop_lsb(&mut targets);
-        if pos.attackers_to(to, occ_no_king) & their == 0 {
-            list.push(Move::new(ksq, to));
+    // Enemy attacks with our king lifted from the board: exactly the squares
+    // a king move may not land on (slider x-rays through the king included).
+    let occ_nk = occ ^ bb(ksq);
+    let danger = attacks_by(t, pos, them, occ_nk);
+
+    // King moves.
+    let mut king_targets = t.king[(ksq & 63) as usize] & !our & !danger;
+    if NOISY {
+        king_targets &= their;
+    }
+    while king_targets != 0 {
+        list.push(Move::new(ksq, pop_lsb(&mut king_targets)));
+    }
+
+    // Castling (a quiet move, fully validated).
+    if !NOISY && pos.castling != 0 {
+        let king_home = if us == WHITE { 4u8 } else { 60u8 };
+        if ksq == king_home {
+            let mv = Move::new(king_home, king_home + 2);
+            if castling_legal(pos, mv, danger) {
+                list.push(mv);
+            }
+            let mv = Move::new(king_home, king_home - 2);
+            if castling_legal(pos, mv, danger) {
+                list.push(mv);
+            }
         }
     }
 
-    // Castling (castling_legal checks rights, path, and attacked squares).
-    let king_home = if us == WHITE { 4u8 } else { 60u8 };
-    if castling_legal(pos, Move::new(king_home, king_home + 2)) {
-        list.push(Move::new(king_home, king_home + 2));
-    }
-    if castling_legal(pos, Move::new(king_home, king_home - 2)) {
-        list.push(Move::new(king_home, king_home - 2));
-    }
-
-    // Double check: only king moves can escape it.
-    if count(checkers) >= 2 {
+    // Checkers are only needed when the king is actually attacked.
+    let checkers = if danger & bb(ksq) != 0 {
+        attackers_to(t, pos, ksq, occ) & their
+    } else {
+        0
+    };
+    if checkers.count_ones() > 1 {
+        // Double check: only king moves can escape.
         return;
     }
-
-    // Everything a non-king move must land on: the checker square plus the
-    // squares between it and the king, or simply any square not ours.
     let target = if checkers != 0 {
         between(ksq, lsb(checkers)) | checkers
     } else {
         !our
     };
 
-    // Pinned pieces and the line each of them may move along. Snipers are
-    // found with empty-board attacks: an own piece between king and slider
-    // would otherwise hide the slider.
+    // Pinned pieces and the line each may move along.
     let rook_queens = (pos.pieces[ROOK - 1] | pos.pieces[QUEEN - 1]) & their;
     let bishop_queens = (pos.pieces[BISHOP - 1] | pos.pieces[QUEEN - 1]) & their;
     let mut pinned = 0;
-    let mut pin_line = [0u64; 64];
+    let mut pins = Pins::new();
     let mut snipers =
-        (magics::rook_attacks(ksq, 0) & rook_queens) | (magics::bishop_attacks(ksq, 0) & bishop_queens);
+        (t.rook.attacks(ksq, 0) & rook_queens) | (t.bishop.attacks(ksq, 0) & bishop_queens);
     while snipers != 0 {
         let sniper = pop_lsb(&mut snipers);
-        let blockers = between(ksq, sniper) & occ;
-        if blockers != 0 && count(blockers) == 1 {
+        let ray = between(ksq, sniper);
+        let blockers = ray & occ;
+        if blockers != 0 && blockers & (blockers - 1) == 0 {
             let blocker = lsb(blockers);
             pinned |= bb(blocker);
-            pin_line[blocker as usize] = between(ksq, sniper) | bb(sniper) | bb(ksq);
+            pins.push(blocker, ray | bb(sniper) | bb(ksq));
         }
     }
 
-    // Pawns.
+    // Pawns: set-wise for the unpinned ones (the common case), one by one for
+    // pinned pawns, which must stay on their pin line.
     let pawns = pos.pieces[PAWN - 1] & our;
-    let promo_rank = if us == WHITE { 7 } else { 0 };
-    let start_rank = if us == WHITE { 1 } else { 6 };
-    let push: i8 = if us == WHITE { 8 } else { -8 };
-    let mut pawn_bb = pawns;
-    while pawn_bb != 0 {
-        let from = pop_lsb(&mut pawn_bb);
-        let is_pinned = pinned & bb(from) != 0;
-        let line = pin_line[from as usize];
-
-        let mut caps = magics::pawn_attacks(us, from) & their & target;
-        if is_pinned {
-            caps &= line;
+    let empty = !occ;
+    let free = pawns & !pinned;
+    if us == WHITE {
+        let mut ne = ((free & !FILE_H) << 9) & their & target;
+        let mut nw = ((free & !FILE_A) << 7) & their & target;
+        while ne != 0 {
+            let to = pop_lsb(&mut ne);
+            push_pawn_move(list, to - 9, to);
         }
+        while nw != 0 {
+            let to = pop_lsb(&mut nw);
+            push_pawn_move(list, to - 7, to);
+        }
+        let single_all = (free << 8) & empty;
+        let mut double = ((single_all & RANK_3) << 8) & empty & target;
+        let mut single = single_all & target;
+        if NOISY {
+            single &= RANK_8;
+            double = 0;
+        }
+        while single != 0 {
+            let to = pop_lsb(&mut single);
+            push_pawn_move(list, to - 8, to);
+        }
+        while double != 0 {
+            let to = pop_lsb(&mut double);
+            list.push(Move::new(to - 16, to));
+        }
+    } else {
+        let mut sw = ((free & !FILE_A) >> 9) & their & target;
+        let mut se = ((free & !FILE_H) >> 7) & their & target;
+        while sw != 0 {
+            let to = pop_lsb(&mut sw);
+            push_pawn_move(list, to + 9, to);
+        }
+        while se != 0 {
+            let to = pop_lsb(&mut se);
+            push_pawn_move(list, to + 7, to);
+        }
+        let single_all = (free >> 8) & empty;
+        let mut double = ((single_all & RANK_6) >> 8) & empty & target;
+        let mut single = single_all & target;
+        if NOISY {
+            single &= RANK_1;
+            double = 0;
+        }
+        while single != 0 {
+            let to = pop_lsb(&mut single);
+            push_pawn_move(list, to + 8, to);
+        }
+        while double != 0 {
+            let to = pop_lsb(&mut double);
+            list.push(Move::new(to + 16, to));
+        }
+    }
+
+    let mut pp = pawns & pinned;
+    while pp != 0 {
+        let from = pop_lsb(&mut pp);
+        let line = pins.line(from);
+        let mut caps = t.pawn[us][from as usize] & their & target & line;
         while caps != 0 {
             let to = pop_lsb(&mut caps);
             push_pawn_move(list, from, to);
         }
-
-        if rank_of(from) != promo_rank {
-            let one = (from as i8 + push) as u8;
-            if pos.mailbox[one as usize] == 0 {
-                if bb(one) & target != 0 && (!is_pinned || line & bb(one) != 0) {
+        if us == WHITE {
+            if rank_of(from) < 7 {
+                let one = from + 8;
+                if bb(one) & empty & line & target != 0 {
+                    if !NOISY || one >= 56 {
+                        push_pawn_move(list, from, one);
+                    }
+                    if !NOISY && rank_of(from) == 1 {
+                        let two = from + 16;
+                        if bb(two) & empty & line & target != 0 {
+                            list.push(Move::new(from, two));
+                        }
+                    }
+                }
+            }
+        } else if rank_of(from) > 0 {
+            let one = from - 8;
+            if bb(one) & empty & line & target != 0 {
+                if !NOISY || one < 8 {
                     push_pawn_move(list, from, one);
                 }
-                if rank_of(from) == start_rank {
-                    let two = (from as i8 + 2 * push) as u8;
-                    // Only the destination has to resolve the check; the
-                    // intermediate square merely has to be empty.
-                    if pos.mailbox[two as usize] == 0
-                        && bb(two) & target != 0
-                        && (!is_pinned || (line & bb(one) != 0 && line & bb(two) != 0))
-                    {
+                if !NOISY && rank_of(from) == 6 {
+                    let two = from - 16;
+                    if bb(two) & empty & line & target != 0 {
                         list.push(Move::new(from, two));
                     }
                 }
@@ -263,11 +482,10 @@ pub fn generate_legal(pos: &Position, list: &mut MoveList) {
         }
     }
 
-    // En passant: the captured pawn and the moving pawn both leave their
-    // squares, which can expose the king, so verify the resulting occupancy.
+    // En passant (a capture, kept in both modes).
     if pos.ep != NO_SQUARE {
         let to = pos.ep;
-        let mut froms = magics::pawn_attacks(them, to) & pawns;
+        let mut froms = t.pawn[them][to as usize] & pawns;
         while froms != 0 {
             let from = pop_lsb(&mut froms);
             if en_passant_legal(pos, from, to) {
@@ -277,39 +495,63 @@ pub fn generate_legal(pos: &Position, list: &mut MoveList) {
     }
 
     // Knights and sliders.
-    generate_piece_moves(pos, list, KNIGHT, knight_from, target, pinned, &pin_line, occ);
-    generate_piece_moves(pos, list, BISHOP, magics::bishop_attacks, target, pinned, &pin_line, occ);
-    generate_piece_moves(pos, list, ROOK, magics::rook_attacks, target, pinned, &pin_line, occ);
-    generate_piece_moves(pos, list, QUEEN, magics::queen_attacks, target, pinned, &pin_line, occ);
+    let piece_target = if NOISY { target & their } else { target };
+    gen_piece(
+        list,
+        pos.pieces[KNIGHT - 1] & our,
+        |sq, _| t.knight[sq as usize],
+        piece_target,
+        pinned,
+        &pins,
+        occ,
+    );
+    gen_piece(
+        list,
+        pos.pieces[BISHOP - 1] & our,
+        |sq, o| t.bishop.attacks(sq, o),
+        piece_target,
+        pinned,
+        &pins,
+        occ,
+    );
+    gen_piece(
+        list,
+        pos.pieces[ROOK - 1] & our,
+        |sq, o| t.rook.attacks(sq, o),
+        piece_target,
+        pinned,
+        &pins,
+        occ,
+    );
+    gen_piece(
+        list,
+        pos.pieces[QUEEN - 1] & our,
+        |sq, o| t.rook.attacks(sq, o) | t.bishop.attacks(sq, o),
+        piece_target,
+        pinned,
+        &pins,
+        occ,
+    );
 }
 
-#[inline]
-fn knight_from(sq: u8, _occ: Bitboard) -> Bitboard {
-    magics::knight_attacks(sq)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn generate_piece_moves(
-    pos: &Position,
+#[inline(always)]
+fn gen_piece<F: Fn(u8, Bitboard) -> Bitboard>(
     list: &mut MoveList,
-    pt: usize,
-    attacks: fn(u8, Bitboard) -> Bitboard,
+    mut from_bb: Bitboard,
+    attacks: F,
     target: Bitboard,
     pinned: Bitboard,
-    pin_line: &[Bitboard; 64],
+    pins: &Pins,
     occ: Bitboard,
 ) {
-    let us = pos.side as usize;
-    let mut from_bb = pos.pieces[pt - 1] & pos.colors[us];
     while from_bb != 0 {
         let from = pop_lsb(&mut from_bb);
         let mut att = attacks(from, occ) & target;
         if pinned & bb(from) != 0 {
-            att &= pin_line[from as usize];
+            att &= pins.line(from);
         }
         while att != 0 {
-            let to = pop_lsb(&mut att);
-            list.push(Move::new(from, to));
+            list.push(Move::new(from, pop_lsb(&mut att)));
         }
     }
 }
@@ -324,6 +566,7 @@ pub fn generate_pseudo_legal(pos: &Position, list: &mut MoveList) {
     let our = pos.colors[us];
     let their = pos.colors[them];
     let occ = pos.occupancy();
+    let t = magics::tables();
 
     // Pawns.
     let promo_rank = if us == WHITE { 7 } else { 0 };
@@ -332,7 +575,7 @@ pub fn generate_pseudo_legal(pos: &Position, list: &mut MoveList) {
     let mut pawn_bb = pos.pieces[PAWN - 1] & our;
     while pawn_bb != 0 {
         let from = pop_lsb(&mut pawn_bb);
-        let mut caps = magics::pawn_attacks(us, from) & their;
+        let mut caps = t.pawn[us][from as usize] & their;
         while caps != 0 {
             let to = pop_lsb(&mut caps);
             push_pawn_move(list, from, to);
@@ -354,7 +597,7 @@ pub fn generate_pseudo_legal(pos: &Position, list: &mut MoveList) {
     // En passant captures (king safety is verified by the caller).
     if pos.ep != NO_SQUARE {
         let to = pos.ep;
-        let mut froms = magics::pawn_attacks(them, to) & pos.pieces[PAWN - 1] & our;
+        let mut froms = t.pawn[them][to as usize] & pos.pieces[PAWN - 1] & our;
         while froms != 0 {
             let from = pop_lsb(&mut froms);
             list.push(Move::new(from, to));
@@ -362,38 +605,45 @@ pub fn generate_pseudo_legal(pos: &Position, list: &mut MoveList) {
     }
 
     // Knights and sliders.
-    for (pt, attacks) in [
-        (KNIGHT, knight_from as fn(u8, Bitboard) -> Bitboard),
-        (BISHOP, magics::bishop_attacks),
-        (ROOK, magics::rook_attacks),
-        (QUEEN, magics::queen_attacks),
-    ] {
-        let mut from_bb = pos.pieces[pt - 1] & our;
-        while from_bb != 0 {
-            let from = pop_lsb(&mut from_bb);
-            let mut att = attacks(from, occ) & !our;
-            while att != 0 {
-                let to = pop_lsb(&mut att);
-                list.push(Move::new(from, to));
+    macro_rules! gen_sliders {
+        ($pieces:expr, $attacks:expr) => {{
+            let mut from_bb = $pieces & our;
+            while from_bb != 0 {
+                let from = pop_lsb(&mut from_bb);
+                let mut att = $attacks(from, occ) & !our;
+                while att != 0 {
+                    list.push(Move::new(from, pop_lsb(&mut att)));
+                }
             }
-        }
+        }};
     }
+    gen_sliders!(pos.pieces[KNIGHT - 1], |sq, _occ| t.knight[(sq & 63) as usize]);
+    gen_sliders!(pos.pieces[BISHOP - 1], |sq, occ| t.bishop.attacks(sq, occ));
+    gen_sliders!(pos.pieces[ROOK - 1], |sq, occ| t.rook.attacks(sq, occ));
+    gen_sliders!(pos.pieces[QUEEN - 1], |sq, occ| {
+        t.rook.attacks(sq, occ) | t.bishop.attacks(sq, occ)
+    });
 
     // King.
     let ksq = pos.kings[us];
-    let mut king_moves = magics::king_attacks(ksq) & !our;
+    let mut king_moves = t.king[ksq as usize] & !our;
     while king_moves != 0 {
         let to = pop_lsb(&mut king_moves);
         list.push(Move::new(ksq, to));
     }
 
     // Castling (fully validated, see above).
-    let king_home = if us == WHITE { 4u8 } else { 60u8 };
-    if castling_legal(pos, Move::new(king_home, king_home + 2)) {
-        list.push(Move::new(king_home, king_home + 2));
-    }
-    if castling_legal(pos, Move::new(king_home, king_home - 2)) {
-        list.push(Move::new(king_home, king_home - 2));
+    if pos.castling != 0 {
+        let danger = attacks_by(t, pos, them, occ ^ bb(ksq));
+        let king_home = if us == WHITE { 4u8 } else { 60u8 };
+        let mv = Move::new(king_home, king_home + 2);
+        if castling_legal(pos, mv, danger) {
+            list.push(mv);
+        }
+        let mv = Move::new(king_home, king_home - 2);
+        if castling_legal(pos, mv, danger) {
+            list.push(mv);
+        }
     }
 }
 
@@ -409,7 +659,9 @@ pub fn is_legal(pos: &Position, mv: Move) -> bool {
     }
     // Castling moves need path checks that a make/unmake cannot express.
     if piece_type(pc) == KING && (mv.to() as i32 - from as i32).abs() == 2 {
-        return castling_legal(pos, mv);
+        let t = magics::tables();
+        let danger = attacks_by(t, pos, pos.side as usize ^ 1, pos.occupancy() ^ bb(from));
+        return castling_legal(pos, mv, danger);
     }
     let mut pseudo = MoveList::new();
     generate_pseudo_legal(pos, &mut pseudo);
@@ -435,11 +687,13 @@ pub fn perft(pos: &mut Position, depth: u32) -> u64 {
         return list.len() as u64;
     }
     let mut nodes = 0;
-    for i in 0..list.len() {
-        let mv = list.get(i);
+    let mut i = 0;
+    while i < list.len() {
+        let mv = list.get_unchecked(i);
         let undo = pos.make_move(mv);
         nodes += perft(pos, depth - 1);
         pos.unmake_move(mv, undo);
+        i += 1;
     }
     nodes
 }
@@ -449,10 +703,35 @@ mod tests {
     use super::*;
     use crate::bench::PERFT_SUITE;
     use crate::board::STARTPOS_FEN;
+    use crate::rng::Rng;
 
     fn perft_fen(fen: &str, depth: u32) -> u64 {
         let mut pos = Position::from_fen(fen).expect("valid fen");
         perft(&mut pos, depth)
+    }
+
+    fn sorted(list: &MoveList) -> Vec<Move> {
+        let mut v: Vec<Move> = list.iter().collect();
+        v.sort_by_key(|m| m.raw());
+        v
+    }
+
+    /// Every legal noisy move, as produced by filtering `generate_legal`.
+    fn filtered_noisy(pos: &Position) -> Vec<Move> {
+        let mut legal = MoveList::new();
+        generate_legal(pos, &mut legal);
+        let mut v: Vec<Move> = legal
+            .iter()
+            .filter(|&mv| pos.is_capture(mv) || mv.promo() != 0)
+            .collect();
+        v.sort_by_key(|m| m.raw());
+        v
+    }
+
+    fn check_noisy(pos: &Position) {
+        let mut noisy = MoveList::new();
+        generate_noisy(pos, &mut noisy);
+        assert_eq!(sorted(&noisy), filtered_noisy(pos), "for {}", pos.to_fen());
     }
 
     #[test]
@@ -534,6 +813,44 @@ mod tests {
                 );
                 pos.unmake_move(mv, undo);
                 assert_eq!(pos, original, "unmake of {mv:?} changed the position");
+            }
+        }
+    }
+
+    #[test]
+    fn generate_noisy_matches_filtered_legal_on_suite() {
+        for &(fen, _, _) in PERFT_SUITE {
+            let pos = Position::from_fen(fen).expect("valid fen");
+            check_noisy(&pos);
+        }
+        for fen in [
+            "8/8/8/8/k2pP2Q/8/8/4K3 b - e3 0 1",
+            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+            "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1",
+            // In check: only capture/promotion evasions are noisy.
+            "4k3/8/8/8/8/8/4r3/4K3 w - - 0 1",
+            "4k3/8/8/8/8/8/4r3/4K3 w - - 0 1",
+            "8/8/8/8/8/5q2/6k1/7K w - - 0 1",
+        ] {
+            let pos = Position::from_fen(fen).expect("valid fen");
+            check_noisy(&pos);
+        }
+    }
+
+    #[test]
+    fn generate_noisy_matches_filtered_legal_on_random_walk() {
+        let mut rng = Rng::new(0x5EED_0F_7E57);
+        for _game in 0..12 {
+            let mut pos = Position::startpos();
+            for _ply in 0..80u32 {
+                check_noisy(&pos);
+                let mut list = MoveList::new();
+                generate_legal(&pos, &mut list);
+                if list.is_empty() {
+                    break;
+                }
+                let mv = list.get(rng.below(list.len() as u32) as usize);
+                pos.make_move(mv);
             }
         }
     }
