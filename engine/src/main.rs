@@ -1,6 +1,6 @@
 //! Pawnstorm engine binary: UCI front end, perft, bench and self-play.
 
-use pawnstorm_engine::{arena, bench, board::perft, selfplay, uci, Position};
+use pawnstorm_engine::{arena, bench, board::perft, play, selfplay, uci, Position};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -56,6 +56,39 @@ fn main() {
                 std::process::exit(2);
             }
         },
+        Some("play") => {
+            let mut cfg = play::PlayConfig::default();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--depth" => {
+                        cfg.depth = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(cfg.depth);
+                        i += 2;
+                    }
+                    "--time" => {
+                        cfg.movetime_ms = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(cfg.movetime_ms);
+                        i += 2;
+                    }
+                    "--weights" => {
+                        cfg.weights = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--black" => {
+                        cfg.player_white = false;
+                        i += 1;
+                    }
+                    "--hash" => {
+                        cfg.hash_mb = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(cfg.hash_mb);
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown play flag {other}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            play::run(&cfg)
+        }
         Some("evalnnue") => match args.get(1) {
             Some(path) => evalnnue(path),
             None => Err(std::io::Error::new(
@@ -67,6 +100,7 @@ fn main() {
             eprintln!(
                 "Pawnstorm engine\n\n\
                  usage:\n  \
+                 pawnstorm play [--depth N] [--time MS] [--weights F] [--black]   terminal chess UI\n  \
                  pawnstorm uci              UCI front end\n  \
                  pawnstorm perft [depth] [fen]   movegen perft\n  \
                  pawnstorm bench [search]        benchmark suite\n  \

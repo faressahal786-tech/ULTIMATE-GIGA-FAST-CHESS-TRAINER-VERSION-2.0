@@ -9,6 +9,7 @@ pub mod bench;
 pub mod board;
 pub mod data;
 pub mod eval;
+pub mod play;
 pub mod rng;
 pub mod search;
 pub mod selfplay;

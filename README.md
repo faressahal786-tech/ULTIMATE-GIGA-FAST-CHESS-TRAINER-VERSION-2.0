@@ -16,7 +16,8 @@ The engine uses no pretrained chess weights.
   hashing, transposition table, iterative deepening, PVS alpha-beta with
   aspiration windows, null-move pruning, LMR, futility/late-move pruning,
   quiescence search, killers/history/MVV-LVA ordering, time management,
-  PV tracking and a UCI front end.
+  PV tracking, a UCI front end and an interactive terminal UI
+  (`pawnstorm play`).
 - **NNUE** (`engine/src/eval/`, spec in `docs/NNUE_SPEC.md`):
   HalfKA2 perspective features (45056 inputs, both perspectives, 256-wide
   feature transformer), clamped-ReLU, value head (32) and a from-to policy
@@ -63,6 +64,10 @@ Python 3 with numpy and torch, MSYS2 UCRT GCC for linking on Windows
 ```powershell
 # Build the engine
 cargo build --release
+
+# Play in the terminal (board UI: e2e4 / Nf3 / O-O, undo, hint, eval, ...)
+cargo run --release -- play
+cargo run --release -- play --depth 10 --weights weights.psw   # stronger / NNUE
 
 # Correctness + speed
 cargo test
