@@ -96,8 +96,15 @@ pub fn show_board(
     pieces: &PieceSet,
     size: f32,
 ) -> BoardResponse {
-    let (response, painter) = ui.allocate_painter(egui::vec2(size, size), egui::Sense::click());
-    let board_rect = response.rect;
+    let (board_rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    // Explicit, stable id: auto ids shift when the surrounding UI changes
+    // (e.g. the move list growing), which silently loses clicks.
+    let response = ui.interact(
+        board_rect,
+        egui::Id::new("pawnstorm_chessboard"),
+        egui::Sense::click(),
+    );
+    let painter = ui.painter_at(board_rect);
     let side = square_side(board_rect);
 
     // Squares, highlights and coordinates.
@@ -198,6 +205,68 @@ mod tests {
 
     fn assert_pos_eq(a: egui::Pos2, b: egui::Pos2) {
         assert!((a - b).length() < 1e-4, "{a:?} != {b:?}");
+    }
+
+    fn raw_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn simulated_click_returns_the_clicked_square() {
+        let ctx = egui::Context::default();
+        let pos = Position::startpos();
+        let state = BoardState::default();
+        let pieces = crate::gui::pieces::PieceSet::new(&ctx);
+        let mut board_rect = egui::Rect::NOTHING;
+
+        // Pass 1: measure where the board lands and register the widget.
+        let mut output = ctx.run_ui(raw_input(), |ui| {
+            let _ = show_board(ui, &pos, &state, &pieces, 700.0);
+            board_rect = ui.min_rect();
+        });
+        output.textures_delta.clear();
+        assert!(board_rect.width() > 0.0);
+
+        let side = board_rect.width().min(board_rect.height()) / 8.0;
+        // e2 (square 12): file 4, rank 1 -> column 4, row 6 from the top.
+        let click = board_rect.min + egui::vec2(4.5 * side, 6.5 * side);
+
+        // Pass 2: press on the square (egui detects a click on release).
+        let mut input = raw_input();
+        input.events = vec![
+            egui::Event::PointerMoved(click),
+            egui::Event::PointerButton {
+                pos: click,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+        ];
+        let mut result = BoardResponse::None;
+        let mut output = ctx.run_ui(input, |ui| {
+            result = show_board(ui, &pos, &state, &pieces, 700.0);
+        });
+        output.textures_delta.clear();
+
+        // Pass 3: release over the same square.
+        let mut input = raw_input();
+        input.events = vec![egui::Event::PointerButton {
+            pos: click,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }];
+        let mut output = ctx.run_ui(input, |ui| {
+            result = show_board(ui, &pos, &state, &pieces, 700.0);
+        });
+        output.textures_delta.clear();
+        assert_eq!(result, BoardResponse::Click(12));
     }
 
     #[test]

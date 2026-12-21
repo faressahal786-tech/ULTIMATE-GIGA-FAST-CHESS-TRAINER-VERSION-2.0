@@ -756,3 +756,161 @@ mod tests {
         assert_eq!(format_nodes(2_400_000), "2.4M");
     }
 }
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    use egui::{Event, PointerButton, Pos2, Rect};
+
+    fn headless(ctx: &egui::Context) -> ChessApp {
+        ChessApp {
+            game: Game::new(PlayerSide::White),
+            engine: EngineSession::new(None, 8),
+            pieces: PieceSet::new(ctx),
+            board_state: BoardState::default(),
+            depth: 4,
+            last_info: None,
+            weights: None,
+            weights_input: String::new(),
+            side_choice: PlayerSide::White,
+            hint: None,
+            hint_pending: false,
+            search_key: None,
+            engine_error: None,
+        }
+    }
+
+    fn pass(ctx: &egui::Context, app: &mut ChessApp, events: Vec<Event>) -> Rect {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 800.0))),
+            ..Default::default()
+        };
+        input.events = events;
+        let mut board_rect = Rect::NOTHING;
+        let mut output = ctx.run_ui(input, |ui| {
+            app.board_area(ui);
+            if let Some(resp) = ui.ctx().read_response(egui::Id::new("pawnstorm_chessboard")) {
+                board_rect = resp.rect;
+            }
+        });
+        output.textures_delta.clear();
+        board_rect
+    }
+
+    fn press_release(ctx: &egui::Context, app: &mut ChessApp, pos: Pos2) {
+        pass(
+            ctx,
+            app,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        pass(
+            ctx,
+            app,
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+    }
+
+    #[test]
+    fn clicking_e2_then_e4_plays_the_move() {
+        let ctx = egui::Context::default();
+        let mut app = headless(&ctx);
+        let rect = pass(&ctx, &mut app, vec![]);
+        assert!(rect.width() > 0.0, "board must be laid out");
+        let e2 = crate::gui::board_widget::square_rect(rect, 12, false).center();
+        let e4 = crate::gui::board_widget::square_rect(rect, 28, false).center();
+
+        press_release(&ctx, &mut app, e2);
+        assert_eq!(app.board_state.selected, Some(12), "clicking e2 selects the pawn");
+
+        press_release(&ctx, &mut app, e4);
+        assert_eq!(
+            app.game.history().first().map(|(_, mv)| *mv),
+            Some(Move::new(12, 28)),
+            "clicking e4 plays e2e4"
+        );
+    }
+}
+
+#[cfg(test)]
+mod panel_layout_tests {
+    use super::*;
+    use egui::{Event, PointerButton, Pos2, Rect};
+
+    fn headless(ctx: &egui::Context) -> ChessApp {
+        ChessApp {
+            game: Game::new(PlayerSide::White),
+            engine: EngineSession::new(None, 8),
+            pieces: PieceSet::new(ctx),
+            board_state: BoardState::default(),
+            depth: 4,
+            last_info: None,
+            weights: None,
+            weights_input: String::new(),
+            side_choice: PlayerSide::White,
+            hint: None,
+            hint_pending: false,
+            search_key: None,
+            engine_error: None,
+        }
+    }
+
+    fn pass(ctx: &egui::Context, app: &mut ChessApp, events: Vec<Event>) -> Rect {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 760.0))),
+            ..Default::default()
+        };
+        input.events = events;
+        let mut board_rect = Rect::NOTHING;
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::Panel::right("side_panel")
+                .exact_size(300.0)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(BG_PANEL).inner_margin(Margin::same(14)))
+                .show(ui, |ui| app.side_panel(ui));
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(14)))
+                .show(ui, |ui| app.board_area(ui));
+            if let Some(resp) = ui.ctx().read_response(egui::Id::new("pawnstorm_chessboard")) {
+                board_rect = resp.rect;
+            }
+        });
+        output.textures_delta.clear();
+        board_rect
+    }
+
+    fn press_release(ctx: &egui::Context, app: &mut ChessApp, pos: Pos2) {
+        pass(ctx, app, vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ]);
+        pass(ctx, app, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+    }
+
+    #[test]
+    fn clicking_works_inside_the_real_panel_layout() {
+        let ctx = egui::Context::default();
+        let mut app = headless(&ctx);
+        let rect = pass(&ctx, &mut app, vec![]);
+        assert!(rect.width() > 0.0);
+        let e2 = crate::gui::board_widget::square_rect(rect, 12, false).center();
+        let e4 = crate::gui::board_widget::square_rect(rect, 28, false).center();
+        press_release(&ctx, &mut app, e2);
+        assert_eq!(app.board_state.selected, Some(12));
+        press_release(&ctx, &mut app, e4);
+        assert_eq!(app.game.history().first().map(|(_, mv)| *mv), Some(Move::new(12, 28)));
+    }
+}
