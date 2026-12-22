@@ -3,8 +3,8 @@
 The contract is ``docs/NNUE_SPEC.md``:
 
 * :func:`quantize` turns the float :class:`~pawnstorm_trainer.model.PawnstormNet`
-  into :class:`NetworkWeights` (i16 feature transformer, i16 dense weights
-  clipped to +/-511, i32 biases),
+  into :class:`NetworkWeights` (i16 feature transformer, i8 dense weights
+  clipped to +/-127, i32 biases),
 * :func:`fit_scales` picks ``shift1..4`` and ``value_scale``/``policy_scale``
   so the integer forward pass approximates the float model in centipawns
   (least squares over sampled positions),
@@ -45,10 +45,14 @@ __all__ = [
     "write_psw",
 ]
 
-#: Dense weights are clipped to this magnitude so i32 sums cannot overflow.
-DENSE_LIMIT = 511
+#: Dense weights are clipped to this magnitude (i8). With activations in
+#: 0..127 each u8 x i8 pair sum fits in i16, so ``maddubs`` cannot saturate,
+#: and the i32 sums (512 * 127 * 127) cannot overflow either.
+DENSE_LIMIT = 127
+#: Maximum dense-layer activation, matching ``weights.rs::ACT_MAX``.
+ACT_MAX = 127
 #: Default scale applied to the feature-transformer weights.
-FT_SCALE = 255.0
+FT_SCALE = float(ACT_MAX)
 
 _PSW_STRUCT = "<4sIIIIIIBBBBff24s"
 
@@ -99,13 +103,13 @@ class NetworkWeights:
     ==============  ========================  =========
     ft_weights      (45056, 256)              i16
     ft_bias         (256,)                    i16
-    value_w1        (512, 32)                  i16
+    value_w1        (512, 32)                  i8
     value_b1        (32,)                      i32
-    value_w2        (32,)                      i16
+    value_w2        (32,)                      i8
     value_b2        scalar                    i32
-    policy_w1       (512, 64)                  i16
+    policy_w1       (512, 64)                  i8
     policy_b1       (64,)                      i32
-    policy_w2       (64, 4096)                 i16
+    policy_w2       (64, 4096)                 i8
     policy_b2       (4096,)                    i32
     ==============  ========================  =========
     """
@@ -186,13 +190,13 @@ def _sections(weights: NetworkWeights):
     return [
         ("ft_weights", weights.ft_weights, "<i2"),
         ("ft_bias", weights.ft_bias, "<i2"),
-        ("value_w1", weights.value_w1, "<i2"),
+        ("value_w1", weights.value_w1, "<i1"),
         ("value_b1", weights.value_b1, "<i4"),
-        ("value_w2", weights.value_w2, "<i2"),
+        ("value_w2", weights.value_w2, "<i1"),
         ("value_b2", np.asarray([weights.value_b2]), "<i4"),
-        ("policy_w1", weights.policy_w1, "<i2"),
+        ("policy_w1", weights.policy_w1, "<i1"),
         ("policy_b1", weights.policy_b1, "<i4"),
-        ("policy_w2", weights.policy_w2, "<i2"),
+        ("policy_w2", weights.policy_w2, "<i1"),
         ("policy_b2", weights.policy_b2, "<i4"),
     ]
 
@@ -222,6 +226,12 @@ def _validate(weights: NetworkWeights) -> None:
     for name in ("shift1", "shift2", "shift3", "shift4"):
         if not 0 <= int(getattr(weights, name)) <= 255:
             raise ValueError(f"{name} must fit in a u8, got {getattr(weights, name)!r}")
+    for name in ("value_w1", "value_w2", "policy_w1", "policy_w2"):
+        array = np.asarray(getattr(weights, name))
+        if array.size and int(np.abs(array.astype(np.int64)).max()) > DENSE_LIMIT:
+            raise ValueError(
+                f"{name} exceeds the maximum dense weight magnitude {DENSE_LIMIT}"
+            )
 
 
 def write_psw(weights: NetworkWeights, path) -> None:
@@ -293,13 +303,13 @@ def read_psw(path) -> NetworkWeights:
         layout = [
             ("ft_weights", features * ft_out, (features, ft_out), "<i2"),
             ("ft_bias", ft_out, (ft_out,), "<i2"),
-            ("value_w1", 2 * ft_out * value_hidden, (2 * ft_out, value_hidden), "<i2"),
+            ("value_w1", 2 * ft_out * value_hidden, (2 * ft_out, value_hidden), "<i1"),
             ("value_b1", value_hidden, (value_hidden,), "<i4"),
-            ("value_w2", value_hidden, (value_hidden,), "<i2"),
+            ("value_w2", value_hidden, (value_hidden,), "<i1"),
             ("value_b2", 1, (), "<i4"),
-            ("policy_w1", 2 * ft_out * policy_hidden, (2 * ft_out, policy_hidden), "<i2"),
+            ("policy_w1", 2 * ft_out * policy_hidden, (2 * ft_out, policy_hidden), "<i1"),
             ("policy_b1", policy_hidden, (policy_hidden,), "<i4"),
-            ("policy_w2", policy_hidden * policy_out, (policy_hidden, policy_out), "<i2"),
+            ("policy_w2", policy_hidden * policy_out, (policy_hidden, policy_out), "<i1"),
             ("policy_b2", policy_out, (policy_out,), "<i4"),
         ]
         arrays = {}
@@ -335,12 +345,14 @@ def read_psw(path) -> NetworkWeights:
 # Quantization
 # ---------------------------------------------------------------------------
 
-def _quantize_matrix(weight: torch.Tensor, limit: int) -> tuple[np.ndarray, float]:
-    """Scale ``weight`` to ``[-limit, limit]`` i16, returning ``(q, scale)``."""
+def _quantize_matrix(
+    weight: torch.Tensor, limit: int, dtype=np.int16
+) -> tuple[np.ndarray, float]:
+    """Scale ``weight`` to ``[-limit, limit]`` in ``dtype``, returning ``(q, scale)``."""
     values = np.asarray(weight.detach().cpu().numpy(), dtype=np.float64)
     peak = float(np.abs(values).max()) if values.size else 0.0
     scale = limit / peak if peak > 0.0 else 1.0
-    quantized = np.clip(np.rint(values * scale), -limit, limit).astype(np.int16)
+    quantized = np.clip(np.rint(values * scale), -limit, limit).astype(dtype)
     return quantized, scale
 
 
@@ -379,15 +391,16 @@ def quantize(model: PawnstormNet, ft_scale: float = FT_SCALE) -> NetworkWeights:
     ).astype(np.int16)
 
     # nn.Linear stores [out, in]; the .psw layout is row-major [in, out].
-    value_w1, value_s1 = _quantize_matrix(model.value_h1.weight.T, DENSE_LIMIT)
+    # The dense weights are i8: one byte per weight, u8 x i8 MACs in the engine.
+    value_w1, value_s1 = _quantize_matrix(model.value_h1.weight.T, DENSE_LIMIT, np.int8)
     value_b1 = _quantize_bias(model.value_h1.bias, ft_scale * value_s1)
     value_w2, value_s2 = _quantize_matrix(
-        model.value_h2.weight.reshape(-1), DENSE_LIMIT
+        model.value_h2.weight.reshape(-1), DENSE_LIMIT, np.int8
     )
 
-    policy_w1, policy_s1 = _quantize_matrix(model.policy_h1.weight.T, DENSE_LIMIT)
+    policy_w1, policy_s1 = _quantize_matrix(model.policy_h1.weight.T, DENSE_LIMIT, np.int8)
     policy_b1 = _quantize_bias(model.policy_h1.bias, ft_scale * policy_s1)
-    policy_w2, policy_s2 = _quantize_matrix(model.policy_h2.weight.T, DENSE_LIMIT)
+    policy_w2, policy_s2 = _quantize_matrix(model.policy_h2.weight.T, DENSE_LIMIT, np.int8)
 
     shift1 = _shift_for(ft_scale * value_s1)
     value_alpha = ft_scale * value_s1 / (2**shift1)
@@ -458,7 +471,7 @@ def _accumulate(weights: NetworkWeights, feature_indices) -> np.ndarray:
 def emulate_activations(weights: NetworkWeights, features, counts) -> np.ndarray:
     """Integer FT activations, ``[512]`` for one position or ``[B, 512]``.
 
-    Accumulates in wrapping i16, then applies the clipped ReLU ``0..255``
+    Accumulates in wrapping i16, then applies the clipped ReLU ``0..127``
     to each perspective.
     """
     feats = np.asarray(features, dtype=np.int64)
@@ -486,8 +499,8 @@ def emulate_activations(weights: NetworkWeights, features, counts) -> np.ndarray
     for row in range(batch):
         stm = _accumulate(weights, feats[row, : c0[row]])
         opp = _accumulate(weights, feats[row, HALF : HALF + c1[row]])
-        activations[row, :ft_out] = np.clip(stm.astype(np.int32), 0, 255)
-        activations[row, ft_out:] = np.clip(opp.astype(np.int32), 0, 255)
+        activations[row, :ft_out] = np.clip(stm.astype(np.int32), 0, ACT_MAX)
+        activations[row, ft_out:] = np.clip(opp.astype(np.int32), 0, ACT_MAX)
     return activations[0] if single else activations
 
 
@@ -503,7 +516,7 @@ def _dense_forward(weights: NetworkWeights, activations: np.ndarray):
         weights.value_b1.astype(np.int64)[None, :]
         + acts @ weights.value_w1.astype(np.int64)
     )
-    h1 = np.clip(v1 >> np.int32(weights.shift1), 0, 255).astype(np.int64)
+    h1 = np.clip(v1 >> np.int32(weights.shift1), 0, ACT_MAX).astype(np.int64)
     v2 = _wrap_i32(
         np.int64(weights.value_b2) + h1 @ weights.value_w2.astype(np.int64)
     )
@@ -515,7 +528,7 @@ def _dense_forward(weights: NetworkWeights, activations: np.ndarray):
         weights.policy_b1.astype(np.int64)[None, :]
         + acts @ weights.policy_w1.astype(np.int64)
     )
-    hidden = np.clip(p1 >> np.int32(weights.shift3), 0, 255).astype(np.int64)
+    hidden = np.clip(p1 >> np.int32(weights.shift3), 0, ACT_MAX).astype(np.int64)
     logits = _wrap_i32(
         weights.policy_b2.astype(np.int64)[None, :]
         + hidden @ weights.policy_w2.astype(np.int64)
@@ -595,7 +608,7 @@ def fit_scales(
     """Choose ``shift1..4`` and the output scales by least squares.
 
     The dense weights are already quantized; this picks the shifts that
-    keep the hidden activations inside their ``0..255`` range, then fits
+    keep the hidden activations inside their ``0..127`` range, then fits
     ``value_scale`` (centipawns) and ``policy_scale`` so the integer
     outputs approximate the float model on the sampled positions.
 
@@ -626,7 +639,7 @@ def fit_scales(
     w2 = weights.value_w2.astype(np.int64)
     best = None
     for shift1 in candidates:
-        h1 = np.clip(v1 >> np.int32(shift1), 0, 255).astype(np.int64)
+        h1 = np.clip(v1 >> np.int32(shift1), 0, ACT_MAX).astype(np.int64)
         raw = h1 @ w2
         for shift2 in candidates:
             x = (raw >> np.int32(shift2)).astype(np.float64)
@@ -668,8 +681,8 @@ def fit_scales(
         weights.policy_b1.astype(np.int64)[None, :]
         + acts @ weights.policy_w1.astype(np.int64)
     )
-    shift3 = _smallest_shift_for_clip(p1, 255, candidates)
-    hidden = np.clip(p1 >> np.int32(shift3), 0, 255).astype(np.int64)
+    shift3 = _smallest_shift_for_clip(p1, ACT_MAX, candidates)
+    hidden = np.clip(p1 >> np.int32(shift3), 0, ACT_MAX).astype(np.int64)
     raw_logits = _wrap_i32(
         weights.policy_b2.astype(np.int64)[None, :]
         + hidden @ weights.policy_w2.astype(np.int64)

@@ -11,7 +11,7 @@ POLICY_HIDDEN = 64
 POLICY_OUT = 4096         # from * 64 + to
 
 PSW_MAGIC = b"PSW1"
-PSW_VERSION = 1
+PSW_VERSION = 2  # v2: dense weights are i8 (v1 stored them as i16)
 PSW_HEADER_SIZE = 64
 
 RECORD_MAGIC = b"PSR1"

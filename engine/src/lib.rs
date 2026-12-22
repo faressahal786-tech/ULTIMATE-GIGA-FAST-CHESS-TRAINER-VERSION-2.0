@@ -7,6 +7,7 @@
 pub mod arena;
 pub mod bench;
 pub mod board;
+pub mod book;
 pub mod data;
 pub mod eval;
 pub mod gui;

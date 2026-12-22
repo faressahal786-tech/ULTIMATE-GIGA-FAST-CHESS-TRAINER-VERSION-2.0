@@ -135,31 +135,28 @@ class PawnstormNet(nn.Module):
                 f"counts must have one entry per row ({batch}), "
                 f"got {c0.numel()} / {c1.numel()}"
             )
-        if int(c0.min()) < 0 or int(c1.min()) < 0:
+        limits = torch.stack([c0, c1], dim=1)  # [B, 2]
+        if int(limits.min()) < 0:
             raise ValueError("counts must be non-negative")
-        if int(c0.max()) > HALF or int(c1.max()) > HALF:
+        if int(limits.max()) > HALF:
             raise ValueError(f"counts must not exceed {HALF} per half")
 
-        column = torch.arange(2 * HALF, device=device)
-        half = column // HALF
-        within = column % HALF
-        limits = torch.stack([c0, c1], dim=1)  # [B, 2]
-        valid = within.unsqueeze(0) < limits[:, half]  # [B, 64]
-
-        selected = features[valid]  # [N]
-        rows = torch.arange(batch, device=device).unsqueeze(1).expand_as(valid)[valid]
-        halves = half.unsqueeze(0).expand_as(valid)[valid]
+        # Segment 2*r is row r's side-to-move half, 2*r+1 its opponent half:
+        # the same order as the [B, 2, 32] view of ``features``, so the sums
+        # reshape straight to [B, 512] = [stm | opp] afterwards.
+        limits = limits.reshape(-1)  # [2B]
+        within = torch.arange(HALF, device=device)
+        valid = within.unsqueeze(0) < limits.unsqueeze(1)  # [2B, 32]
+        selected = features.reshape(2 * batch, HALF)[valid]  # [N]
+        segments = torch.arange(2 * batch, device=device).unsqueeze(1).expand_as(valid)[valid]
 
         embedded = self.ft(selected)  # [N, FT_OUT]
         sums = torch.zeros(
             2 * batch, FT_OUT, dtype=embedded.dtype, device=embedded.device
         )
-        sums.index_add_(0, rows + halves * batch, embedded)
-        stm_sum, opp_sum = sums[:batch], sums[batch:]
-
-        stm = (stm_sum + self.ft_bias).clamp(0.0, ACT_MAX)
-        opp = (opp_sum + self.ft_bias).clamp(0.0, ACT_MAX)
-        return torch.cat([stm, opp], dim=1)
+        sums.index_add_(0, segments, embedded)
+        sums.add_(self.ft_bias).clamp_(0.0, ACT_MAX)
+        return sums.view(batch, 2 * FT_OUT)
 
     # ------------------------------------------------------------------
     # Heads

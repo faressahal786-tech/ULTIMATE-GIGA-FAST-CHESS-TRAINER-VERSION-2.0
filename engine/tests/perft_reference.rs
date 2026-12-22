@@ -246,6 +246,25 @@ fn random_walk_positions_match_brute_force() {
                         p.to_fen()
                     );
                 }
+                // generate_noisy must be exactly the legal captures and
+                // promotions, cross-checked against the hand-written brute
+                // generator (independent of generate_legal).
+                let mut noisy = MoveList::new();
+                pawnstorm_engine::board::generate_noisy(&p, &mut noisy);
+                let mut got: Vec<u16> = noisy.iter().map(|m| m.raw()).collect();
+                let mut expected: Vec<u16> = brute_moves(&p)
+                    .into_iter()
+                    .filter(|&mv| {
+                        mv.promo() != 0
+                            || p.mailbox[mv.to() as usize] != 0
+                            || (piece_type(p.mailbox[mv.from() as usize]) == PAWN
+                                && mv.to() == p.ep)
+                    })
+                    .map(|m| m.raw())
+                    .collect();
+                got.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(got, expected, "generate_noisy mismatch at {}", p.to_fen());
             }
         }
     }

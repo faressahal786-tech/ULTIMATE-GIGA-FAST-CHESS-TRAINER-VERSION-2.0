@@ -161,19 +161,23 @@ fn bmi2_available() -> bool {
     }
 }
 
-/// Per-square data for one sliding piece table, packed together so a lookup
-/// touches a single cache line.
+/// Per-square data for one sliding piece table. Kept at 16 bytes with the
+/// pext path's inputs first, so a lookup touches one entry cache line.
 #[derive(Clone, Copy)]
 struct SliderEntry {
     mask: Bitboard,
-    magic: u64,
     offset: u32,
-    shift: u8,
 }
 
 /// Sliding attack tables: either pext-indexed or magic-indexed.
 pub(crate) struct Slider {
     entries: [SliderEntry; 64],
+    /// Magic constants and shifts, only read on the magic fallback path
+    /// (and by the table-consistency test).
+    #[allow(dead_code)]
+    magics: [u64; 64],
+    #[allow(dead_code)]
+    shifts: [u8; 64],
     table: Vec<Bitboard>,
     pext: bool,
 }
@@ -181,7 +185,8 @@ pub(crate) struct Slider {
 impl Slider {
     #[inline(always)]
     pub(crate) fn attacks(&self, sq: u8, occ: Bitboard) -> Bitboard {
-        let e = &self.entries[(sq & 63) as usize];
+        let s = (sq & 63) as usize;
+        let e = &self.entries[s];
         // Dispatch is decided once at table build time; with a native
         // `target-cpu` the pext branch is resolved at compile time.
         #[cfg(target_feature = "bmi2")]
@@ -193,7 +198,7 @@ impl Slider {
         let index = if self.pext {
             pext_u64(occ, e.mask) as usize
         } else {
-            ((occ & e.mask).wrapping_mul(e.magic) >> e.shift) as usize
+            ((occ & e.mask).wrapping_mul(self.magics[s]) >> self.shifts[s]) as usize
         };
         debug_assert!(e.offset as usize + index < self.table.len());
         // SAFETY: `offset` is the start of this square's slice and `index` is
@@ -204,16 +209,16 @@ impl Slider {
     fn build(dirs: &[(i8, i8); 4], seed: u64, use_pext: bool) -> Slider {
         let mut entries = [SliderEntry {
             mask: 0,
-            magic: 0,
             offset: 0,
-            shift: 0,
         }; 64];
+        let mut magics = [0u64; 64];
+        let mut shifts = [0u8; 64];
         let mut total = 0usize;
         for sq in 0..64 {
             let mask = relevant_mask(sq as u8, dirs);
             let bits = mask.count_ones();
             entries[sq].mask = mask;
-            entries[sq].shift = (64 - bits) as u8;
+            shifts[sq] = (64 - bits) as u8;
             entries[sq].offset = total as u32;
             total += 1usize << bits;
         }
@@ -244,7 +249,7 @@ impl Slider {
                 let mask = entries[sq].mask;
                 let bits = mask.count_ones();
                 let n = 1usize << bits;
-                let shift = entries[sq].shift;
+                let shift = shifts[sq];
                 let base = entries[sq].offset as usize;
                 let mut subset = 0u64;
                 for i in 0..n {
@@ -268,7 +273,7 @@ impl Slider {
                             continue 'search;
                         }
                     }
-                    entries[sq].magic = magic;
+                    magics[sq] = magic;
                     for i in 0..n {
                         let index = (occupancy[i].wrapping_mul(magic) >> shift) as usize;
                         table[base + index] = reference[i];
@@ -280,6 +285,8 @@ impl Slider {
 
         Slider {
             entries,
+            magics,
+            shifts,
             table,
             pext: use_pext,
         }
@@ -299,13 +306,14 @@ pub(crate) struct AttackTables {
     /// Empty-board sliding attacks from every square, used by the pin scanner.
     pub(crate) rook_empty: [Bitboard; 64],
     pub(crate) bishop_empty: [Bitboard; 64],
-    /// `zone_rook[k]` / `zone_bishop[k]`: union of the rook / bishop rays from
-    /// every square of the king danger zone around `k` (the king's
-    /// neighbourhood plus the castling path on the home squares). A slider
-    /// outside these masks cannot attack the zone, so movegen can skip its
-    /// attack lookup.
+    /// `zone_rook[k]` / `zone_bishop[k]` / `zone_knight[k]`: union of the
+    /// rook / bishop / knight attacks from every square of the king danger
+    /// zone around `k` (the king's neighbourhood plus the castling path on
+    /// the home squares). A piece outside these masks cannot attack the zone,
+    /// so movegen can skip its attack lookup.
     pub(crate) zone_rook: [Bitboard; 64],
     pub(crate) zone_bishop: [Bitboard; 64],
+    pub(crate) zone_knight: [Bitboard; 64],
     pub(crate) rook: Slider,
     pub(crate) bishop: Slider,
 }
@@ -328,6 +336,7 @@ static TABLES: LazyLock<AttackTables> = LazyLock::new(|| {
     }
     let mut zone_rook = [0u64; 64];
     let mut zone_bishop = [0u64; 64];
+    let mut zone_knight = [0u64; 64];
     let mut rook_empty = [0u64; 64];
     let mut bishop_empty = [0u64; 64];
     for k in 0..64u8 {
@@ -346,6 +355,7 @@ static TABLES: LazyLock<AttackTables> = LazyLock::new(|| {
             let s = crate::board::bitboard::pop_lsb(&mut z);
             zone_rook[k as usize] |= sliding_attacks(s, 0, &ROOK_DIRS);
             zone_bishop[k as usize] |= sliding_attacks(s, 0, &BISHOP_DIRS);
+            zone_knight[k as usize] |= leaper_attacks(s, &KNIGHT_DELTAS);
         }
     }
     // Keep the table layout consistent with the compiled attack path: if the
@@ -360,6 +370,7 @@ static TABLES: LazyLock<AttackTables> = LazyLock::new(|| {
         between,
         zone_rook,
         zone_bishop,
+        zone_knight,
         rook_empty,
         bishop_empty,
         rook,
@@ -496,10 +507,12 @@ mod tests {
                 assert_eq!(bishop_pext.attacks(sq, occ), bishop_expected);
 
                 let e = &rook_magic.entries[sq as usize];
-                let index = ((occ & e.mask).wrapping_mul(e.magic) >> e.shift) as usize;
+                let index =
+                    ((occ & e.mask).wrapping_mul(rook_magic.magics[sq as usize]) >> rook_magic.shifts[sq as usize]) as usize;
                 assert_eq!(rook_magic.table[e.offset as usize + index], rook_expected);
                 let e = &bishop_magic.entries[sq as usize];
-                let index = ((occ & e.mask).wrapping_mul(e.magic) >> e.shift) as usize;
+                let index = ((occ & e.mask).wrapping_mul(bishop_magic.magics[sq as usize])
+                    >> bishop_magic.shifts[sq as usize]) as usize;
                 assert_eq!(bishop_magic.table[e.offset as usize + index], bishop_expected);
             }
         }

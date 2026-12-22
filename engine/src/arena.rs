@@ -130,6 +130,9 @@ pub fn run(cfg: &ArenaConfig) -> io::Result<MatchStats> {
         Some(path) => load_openings(path)?,
         None => Vec::new(),
     };
+    // No point starting workers that can never be handed a game: each worker
+    // allocates its own transposition table (and two evaluators).
+    let workers = workers.min(cfg.games.max(1));
     // Fail fast on unreadable weights.
     make_eval(&cfg.a)?;
     make_eval(&cfg.b)?;
@@ -266,20 +269,20 @@ fn play_game(
 
     let mut resign_streak = 0u32;
     loop {
-        let mut legal = MoveList::new();
-        generate_legal(&pos, &mut legal);
-        if legal.is_empty() {
-            return if pos.in_check() {
-                Some(pos.side_to_move() ^ 1)
-            } else {
-                None
-            };
-        }
+        // Draw adjudication first; checkmate still outranks it, so legal moves
+        // are only generated when the side to move is in check.
         if pos.halfmove >= 100
             || threefold_repetition(keys, pos.halfmove)
             || insufficient_material(&pos)
             || ply >= cfg.max_ply
         {
+            if pos.in_check() {
+                let mut legal = MoveList::new();
+                generate_legal(&pos, &mut legal);
+                if legal.is_empty() {
+                    return Some(pos.side_to_move() ^ 1);
+                }
+            }
             return None;
         }
 
@@ -287,6 +290,16 @@ fn play_game(
         let a_to_move = (stm == 0) == a_is_white;
         let eval: &mut dyn Evaluator = if a_to_move { eval_a } else { eval_b };
         let result = searcher.search(&mut pos, limits, eval, &mut |_| {});
+
+        // No legal move: mate or stalemate (the search returns no move only
+        // then).
+        if result.best_move.is_none() {
+            return if pos.in_check() {
+                Some(stm ^ 1)
+            } else {
+                None
+            };
+        }
 
         if ply > 20 && result.score <= -900 {
             resign_streak += 1;
@@ -297,12 +310,7 @@ fn play_game(
             resign_streak = 0;
         }
 
-        let mv = if result.best_move.is_none() {
-            legal.get(0)
-        } else {
-            result.best_move
-        };
-        pos.make_move(mv);
+        pos.make_move(result.best_move);
         keys.push(pos.key);
         ply += 1;
     }

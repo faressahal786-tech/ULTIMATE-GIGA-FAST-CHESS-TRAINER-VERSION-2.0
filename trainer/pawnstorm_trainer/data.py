@@ -26,8 +26,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import queue
 import struct
 import sys
+import threading
 from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Mapping
@@ -90,6 +92,23 @@ _SQUARES = np.arange(64, dtype=np.int32)
 _SQUARES_FLIPPED = _SQUARES ^ 56
 #: Sort key for padding entries: larger than every real HalfKA2 key (max 703).
 _PAD_KEY = 11 * 64
+
+#: Mailbox code -> HalfKA2 slot for each perspective (0 white, 1 black):
+#: own pieces 0..4, enemy pieces 5..9 and the enemy king 10.  Empty squares
+#: map to 0; they are masked out through ``occupied`` anyway.
+_SLOT_LUT = np.zeros((2, 16), dtype=np.int32)
+for _perspective in (0, 1):
+    for _code in range(16):
+        _color, _kind = _code >> 3, _code & 7
+        if _kind == 0:
+            continue  # empty
+        if _color == _perspective:
+            _SLOT_LUT[_perspective, _code] = _kind - 1
+        elif _kind == PIECE_KING:
+            _SLOT_LUT[_perspective, _code] = ENEMY_KING_SLOT
+        else:
+            _SLOT_LUT[_perspective, _code] = 5 + _kind - 1
+del _perspective, _code, _color, _kind
 
 _CACHE_ARRAYS = ("features", "counts", "value_target", "policy_target", "result", "score")
 
@@ -197,33 +216,27 @@ def _king_squares(board: np.ndarray, color: int) -> np.ndarray:
 
 def _perspective_features(
     board: np.ndarray,
-    colors: np.ndarray,
-    kinds: np.ndarray,
     occupied: np.ndarray,
     anchor: np.ndarray,
     color: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """HalfKA2 features of perspective ``color``: ``[N, 32]`` and counts."""
+) -> np.ndarray:
+    """HalfKA2 features of perspective ``color``: ``[N, 32]`` zero padded."""
     own_king = board == ((color << 3) | PIECE_KING)
     valid = occupied & ~own_king
-    own = colors == color
-    enemy_king = valid & (kinds == PIECE_KING)
-    slot = np.where(own, kinds - 1, np.where(enemy_king, ENEMY_KING_SLOT, 5 + kinds - 1))
-    # int32 before scaling: uint8 slots would wrap in `slot * 64`.
-    slot = slot.astype(np.int32)
+    slot = _SLOT_LUT[color][board]  # [N, 64] int32
     # Every square is expressed from the perspective's point of view: as-is
     # for white, rank-flipped for black (anchor king included).
     squares = _SQUARES if color == 0 else _SQUARES_FLIPPED
     if color != 0:
         anchor = anchor ^ 56
     # Sort pieces by (slot, oriented square); padding sorts after every feature.
-    key = np.where(valid, slot * 64 + squares, _PAD_KEY)
-    order = np.argsort(key, axis=1, kind="stable")
+    key = slot * 64 + squares  # int32, a fresh array we can overwrite
+    key[~valid] = _PAD_KEY
+    order = np.argsort(key, axis=1)  # keys are unique among valid entries
     key = np.take_along_axis(key, order, axis=1)
     half = anchor[:, None] * KING_STRIDE + key[:, :HALF_WIDTH]
     half[key[:, :HALF_WIDTH] >= _PAD_KEY] = 0
-    counts = (key < _PAD_KEY).sum(axis=1).astype(np.int16)
-    return half, counts
+    return half
 
 
 def extract_features(
@@ -257,29 +270,26 @@ def extract_features(
     if n == 0:
         return np.zeros((0, 64), dtype=np.int32), np.zeros((0, 2), dtype=np.int16)
 
-    colors = board >> 3
-    kinds = board & 7
     occupied = board != 0
+    # Each perspective drops exactly its own king, so both halves hold
+    # ``pieces - 1`` valid features (a position has one king per color).
+    half_counts = occupied.sum(axis=1).astype(np.int16) - 1
 
     halves = []
-    half_counts = []
     for color in (0, 1):
         anchor = _king_squares(board, color)
-        half, counts = _perspective_features(
-            board, colors, kinds, occupied, anchor, color
-        )
-        halves.append(half)
-        half_counts.append(counts)
-
+        halves.append(_perspective_features(board, occupied, anchor, color))
     white, black = halves
-    white_counts, black_counts = half_counts
-    white_to_move = side == 0
+
+    white_to_move = (side == 0)[:, None]
     indices = np.empty((n, 64), dtype=np.int32)
-    indices[:, :HALF_WIDTH] = np.where(white_to_move[:, None], white, black)
-    indices[:, HALF_WIDTH:] = np.where(white_to_move[:, None], black, white)
+    indices[:, :HALF_WIDTH] = black
+    np.copyto(indices[:, :HALF_WIDTH], white, where=white_to_move)
+    indices[:, HALF_WIDTH:] = white
+    np.copyto(indices[:, HALF_WIDTH:], black, where=white_to_move)
     counts = np.empty((n, 2), dtype=np.int16)
-    counts[:, 0] = np.where(white_to_move, white_counts, black_counts)
-    counts[:, 1] = np.where(white_to_move, black_counts, white_counts)
+    counts[:, 0] = half_counts
+    counts[:, 1] = half_counts
     return indices, counts
 
 
@@ -399,6 +409,9 @@ class ReplayBuffer:
         self._lru: OrderedDict[tuple[str, int, int], dict[str, np.ndarray]] = (
             OrderedDict()
         )
+        #: Generator used when ``sample_batch`` is called without one, so a
+        #: sampling loop does not build a new generator for every batch.
+        self._rng = np.random.default_rng()
         self._shards = [
             shard
             for shard in (self._scan(path) for path in sorted(self.shard_dir.glob("*.bin")))
@@ -459,6 +472,79 @@ class ReplayBuffer:
         if not self._shards:
             raise ValueError(f"no records found in {self.shard_dir}")
 
+        arrays = self._sample_arrays(batch_size, self._rng if rng is None else rng)
+        return {
+            "features": torch.from_numpy(arrays["features"]),
+            "counts": torch.from_numpy(arrays["counts"]),
+            "value_target": torch.from_numpy(arrays["value_target"]),
+            "policy_target": torch.from_numpy(arrays["policy_target"]),
+            "result": torch.from_numpy(arrays["result"]),
+            "score": torch.from_numpy(arrays["score"]),
+        }
+
+    def prefetch(
+        self,
+        batch_size: int,
+        *,
+        rng: np.random.Generator | int | None = None,
+        depth: int = 1,
+    ) -> Iterable[dict[str, "torch.Tensor"]]:
+        """Yield ``sample_batch`` results while the next batch is prepared.
+
+        A background thread keeps ``depth`` batches queued, so shard loading
+        and feature gathering overlap with whatever the consumer does with
+        the previous batch (typically the model forward/backward pass).  The
+        generator owns its generator of random draws; stop consuming it (or
+        close it) to stop the worker.
+        """
+        batch_size = int(batch_size)
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
+        worker_rng = _as_rng(rng)
+        pending: queue.Queue = queue.Queue(maxsize=max(1, int(depth)))
+        stop = threading.Event()
+
+        def worker() -> None:
+            try:
+                while not stop.is_set():
+                    batch = self.sample_batch(batch_size, worker_rng)
+                    while not stop.is_set():
+                        try:
+                            pending.put(batch, timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
+            except BaseException as exc:  # surface it on the consumer side
+                while not stop.is_set():
+                    try:
+                        pending.put(exc, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+
+        thread = threading.Thread(target=worker, daemon=True, name="pawnstorm-prefetch")
+        thread.start()
+        try:
+            while True:
+                try:
+                    item = pending.get(timeout=0.5)
+                except queue.Empty:
+                    if not thread.is_alive():  # worker died without a result
+                        raise RuntimeError(
+                            "prefetch worker stopped unexpectedly"
+                        ) from None
+                    continue
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            stop.set()
+            thread.join(timeout=5.0)
+
+    def _sample_arrays(
+        self, batch_size: int, rng: np.random.Generator | int
+    ) -> dict[str, np.ndarray]:
+        """Gather ``batch_size`` random rows from the shard caches as numpy."""
         draws = _as_rng(rng).integers(0, self._size, size=batch_size)
         shard_ids = np.searchsorted(self._ends, draws, side="right")
         local = draws - self._starts[shard_ids]
@@ -471,9 +557,9 @@ class ReplayBuffer:
         score = np.empty(batch_size, dtype=np.int16)
 
         for shard_id in np.unique(shard_ids):
-            rows = local[shard_ids == shard_id]
+            where = np.flatnonzero(shard_ids == shard_id)
+            rows = local[where]
             arrays = self._load_shard(self._shards[shard_id])
-            where = shard_ids == shard_id
             features[where] = arrays["features"][rows]
             counts[where] = arrays["counts"][rows]
             value_target[where] = arrays["value_target"][rows]
@@ -482,12 +568,12 @@ class ReplayBuffer:
             score[where] = arrays["score"][rows]
 
         return {
-            "features": torch.from_numpy(features),
-            "counts": torch.from_numpy(counts),
-            "value_target": torch.from_numpy(value_target),
-            "policy_target": torch.from_numpy(policy_target),
-            "result": torch.from_numpy(result),
-            "score": torch.from_numpy(score),
+            "features": features,
+            "counts": counts,
+            "value_target": value_target,
+            "policy_target": policy_target,
+            "result": result,
+            "score": score,
         }
 
     # -- shard loading / caching -----------------------------------------

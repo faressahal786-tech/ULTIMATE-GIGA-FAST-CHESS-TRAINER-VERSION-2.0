@@ -134,6 +134,9 @@ pub fn run(cfg: &SelfPlayConfig) -> io::Result<SelfPlayStats> {
     if cfg.games == 0 {
         return Ok(SelfPlayStats::default());
     }
+    // No point starting workers that can never be handed a game: each worker
+    // allocates its own transposition table.
+    let workers = workers.min(cfg.games);
     if cfg.depth == 0 && cfg.nodes == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -260,11 +263,16 @@ pub(crate) fn threefold_repetition(keys: &[u64], halfmove: u16) -> bool {
         return false;
     };
     let window = (halfmove as usize + 1).min(keys.len());
-    keys[keys.len() - window..]
-        .iter()
-        .filter(|&&k| k == key)
-        .count()
-        >= 3
+    let mut seen = 0;
+    for &k in keys[keys.len() - window..].iter().rev() {
+        if k == key {
+            seen += 1;
+            if seen >= 3 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Plays one game into `records` (results back-filled). Returns the winner
@@ -311,29 +319,40 @@ fn play_game(
 
     let mut random_left = cfg.random_plies;
     let mut resign_streak = 0u32;
-    let mut winner: Option<usize> = None;
+    let winner: Option<usize>;
 
     loop {
-        let mut legal = MoveList::new();
-        generate_legal(&pos, &mut legal);
-        if legal.is_empty() {
-            winner = if pos.in_check() {
-                Some(pos.side_to_move() ^ 1)
-            } else {
-                None // stalemate
-            };
-            break;
-        }
+        // Draw adjudication runs before move generation; the only thing that
+        // outranks it is checkmate, so legal moves are generated only when the
+        // side to move is in check (as the old movegen-first order did).
         if pos.halfmove >= 100
             || threefold_repetition(keys, pos.halfmove)
             || insufficient_material(&pos)
             || ply >= cfg.max_ply
         {
+            if pos.in_check() {
+                let mut legal = MoveList::new();
+                generate_legal(&pos, &mut legal);
+                if legal.is_empty() {
+                    winner = Some(pos.side_to_move() ^ 1);
+                    break;
+                }
+            }
             winner = None;
             break;
         }
 
         if random_left > 0 {
+            let mut legal = MoveList::new();
+            generate_legal(&pos, &mut legal);
+            if legal.is_empty() {
+                winner = if pos.in_check() {
+                    Some(pos.side_to_move() ^ 1)
+                } else {
+                    None // stalemate
+                };
+                break;
+            }
             random_left -= 1;
             let mv = legal.get(rng.below(legal.len() as u32) as usize);
             pos.make_move(mv);
@@ -343,6 +362,17 @@ fn play_game(
         }
 
         let result = searcher.search(&mut pos, &limits, eval, &mut |_| {});
+
+        // The search always returns a move when one is legal, so this is the
+        // mate/stalemate case the old pre-search movegen check caught.
+        if result.best_move.is_none() {
+            winner = if pos.in_check() {
+                Some(pos.side_to_move() ^ 1)
+            } else {
+                None // stalemate
+            };
+            break;
+        }
 
         if cfg.resign && ply > 20 && result.score <= -900 {
             resign_streak += 1;
@@ -364,11 +394,7 @@ fn play_game(
             resign_streak = 0;
         }
 
-        let mv = if result.best_move.is_none() {
-            legal.get(0)
-        } else {
-            result.best_move
-        };
+        let mv = result.best_move;
         records.push(Record::from_position(
             &pos,
             mv,

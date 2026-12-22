@@ -1,4 +1,4 @@
-# Pawnstorm NNUE specification (v1)
+# Pawnstorm NNUE specification (v2)
 
 This is the contract between the Python trainer (`trainer/pawnstorm_trainer/model.py`,
 `export.py`) and the Rust inference (`engine/src/eval/nnue.rs`, `weights.rs`).
@@ -43,22 +43,37 @@ possible and must be tested (`mirror` swaps colors, flips ranks, swaps side).
 
 ## 3. Integer forward pass
 
-All weights below are stored as `i16`, activations as `i32`.
+The feature transformer accumulates in `i16`; its clipped-ReLU output (the
+input of the dense heads) is `u8` in `0..127`. The dense weights are `i8` in
+`-127..127`, so the dense layers are u8 x i8 dot products.
 
 ```
-act[i]  = clamp(acc_view[i], 0, 255)            // i in 0..512, clipped ReLU
+act[i]  = clamp(acc_view[i], 0, 127)            // i in 0..512, u8 clipped ReLU
 v1[j]   = value_b1[j] + sum_i act[i] * value_w1[i][j]        // i32
-h1[j]   = clamp(v1[j] >> shift1, 0, 255)                      // arithmetic shift
+h1[j]   = clamp(v1[j] >> shift1, 0, 127)                      // arithmetic shift, u8
 v2      = value_b2 + sum_j h1[j] * value_w2[j]                // i32
 value   = ((v2 >> shift2) as f32) * value_scale               // centipawns
 
 p1[k]   = policy_b1[k] + sum_i act[i] * policy_w1[i][k]       // i32
-hp[k]   = clamp(p1[k] >> shift3, 0, 255)
+hp[k]   = clamp(p1[k] >> shift3, 0, 127)                      // u8
 logit[m]= (policy_b2[m] + sum_k hp[k] * policy_w2[k][m]) >> shift4   // m = from*64+to
 ```
 
-- Dense weights must satisfy `|w| <= 511` so the i32 sums cannot overflow
-  (worst case `512 * 255 * 511 ≈ 66.7M`).
+- Dense weights must satisfy `|w| <= 127`. The activation maximum is `127`
+  (`ACT_MAX`) and not `255` because the AVX2 kernel uses
+  `_mm256_maddubs_epi16`, whose `i16` result saturates: with `a <= 127` and
+  `|w| <= 127` one pair sum is at most `2 * 127 * 127 = 32258 < 32767`, so the
+  instruction is exact. The i32 accumulation bound is `512 * 127 * 127 =
+  8_257_536`, far inside i32.
+- `_mm256_maddubs_epi16` multiplies u8 activation bytes with i8 weight bytes
+  pairwise; the dense weights are therefore reordered at load time so that one
+  32-byte vector holds, for 8 consecutive outputs, the weights of 4 consecutive
+  inputs (`[w(i0,j), w(i1,j), w(i2,j), w(i3,j)]` per output `j`). A following
+  `_mm256_madd_epi16` with ones folds each group of four into one i32 lane, one
+  full 4-input dot product per output. There is a scalar fallback with the same
+  semantics (plain `[in][out]` weights, i32 accumulation).
+- The Rust implementation dispatches on AVX2 at runtime; a CPU without AVX2
+  uses the scalar loop, with identical integer results.
 - Policy logits are masked to legal moves by the caller (illegal moves ignored).
 
 ## 4. `.psw` weight file format
@@ -68,7 +83,7 @@ Little-endian. Header is 64 bytes:
 | offset | type        | field                                        |
 |-------:|-------------|----------------------------------------------|
 | 0      | u8[4]       | magic `PSW1`                                 |
-| 4      | u32         | version = 1                                  |
+| 4      | u32         | version = 2 (dense weights are i8)           |
 | 8      | u32         | features (45056)                             |
 | 12     | u32         | ft_out (256)                                 |
 | 16     | u32         | value_hidden (32)                            |
@@ -86,14 +101,19 @@ Then, in this exact order:
 
 1. `ft_weights`: i16[features * ft_out], row-major `feature * ft_out + out`
 2. `ft_bias`: i16[ft_out]
-3. `value_w1`: i16[2*ft_out * value_hidden], row-major `in * hidden + out`
+3. `value_w1`: i8[2*ft_out * value_hidden], row-major `in * hidden + out`
 4. `value_b1`: i32[value_hidden]
-5. `value_w2`: i16[value_hidden]
+5. `value_w2`: i8[value_hidden]
 6. `value_b2`: i32
-7. `policy_w1`: i16[2*ft_out * policy_hidden]
+7. `policy_w1`: i8[2*ft_out * policy_hidden]
 8. `policy_b1`: i32[policy_hidden]
-9. `policy_w2`: i16[policy_hidden * policy_out], row-major `k * policy_out + m`
+9. `policy_w2`: i8[policy_hidden * policy_out], row-major `k * policy_out + m`
 10. `policy_b2`: i32[policy_out]
+
+Version 1 of the format stored sections 3, 5, 7 and 9 as i16; version 2 stores
+them as i8 (the header shape is unchanged). A file of the wrong version or
+size is rejected by both the Rust loader and the Python reader, so a stale v1
+weight file is never misread.
 
 ## 5. Training targets and loss
 
@@ -117,8 +137,8 @@ policy: Linear(512, 64) -> ReLU -> Linear(64, 4096)   # from*64+to
 ```
 
 Activations are clamped to `[0, 1]` during training; at export the feature
-transformer is scaled so `1.0` maps to the integer activation maximum `255`
-(default `ft_scale = 255`), which makes the integer clamp equivalent to the
+transformer is scaled so `1.0` maps to the integer activation maximum `127`
+(default `ft_scale = 127`), which makes the integer clamp equivalent to the
 float clamp.
 
 Sparse updates: only rows touched by the batch receive gradients (use
@@ -130,8 +150,8 @@ Kaiming-uniform, final value layer zeroed. No pretrained chess weights, ever.
 ## 7. Export
 
 `export.py` quantizes the float model to the integer format above:
-FT weights scaled so float `1.0` maps to integer `255` (default scale 255,
-clipped to i16), dense layers scaled to i16 (clipped to ±511), then chooses
+FT weights scaled so float `1.0` maps to integer `127` (default scale 127,
+clipped to i16), dense layers scaled to i8 (clipped to ±127), then chooses
 `shift1..4`, biases and `*_scale` so that
 the integer output approximates the float output in centipawns (fit a single
 scale by least squares on a sample of positions). It writes the `.psw` file and

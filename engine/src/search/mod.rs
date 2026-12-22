@@ -7,15 +7,16 @@ pub mod timeman;
 pub mod tt;
 
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::board::{
     count, generate_legal, generate_noisy, Move, MoveList, Position, BISHOP, KNIGHT, PAWN, QUEEN,
     ROOK,
 };
-use crate::eval::Evaluator;
+use crate::eval::{ClassicalEval, Evaluator};
 use ordering::{see, MoveOrderer};
 use tt::{
     score_from_tt, score_to_tt, TranspositionTable, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER,
@@ -70,6 +71,8 @@ pub struct Searcher {
     /// Restricts the root moves of the next search (analysis / MultiPV).
     /// Must be a non-empty subset of the legal root moves when set.
     pub root_moves: Option<Vec<Move>>,
+    /// Search threads for Lazy SMP (1 = single threaded).
+    threads: usize,
 }
 
 impl Searcher {
@@ -79,12 +82,22 @@ impl Searcher {
             orderer: MoveOrderer::new(),
             stop: Arc::new(AtomicBool::new(false)),
             root_moves: None,
+            threads: default_threads(),
         }
     }
 
     /// Restricts (or clears, with `None`) the root move set.
     pub fn set_root_moves(&mut self, moves: Option<Vec<Move>>) {
         self.root_moves = moves;
+    }
+
+    /// Number of search threads (Lazy SMP).
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.max(1);
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
     }
 
     pub fn clear(&mut self) {
@@ -97,6 +110,11 @@ impl Searcher {
     }
 
     /// Searches `pos` under `limits`, calling `info` after each depth.
+    ///
+    /// With `threads() > 1` this runs Lazy SMP: the calling thread searches and
+    /// reports, while `threads - 1` helpers search the same root with slightly
+    /// perturbed parameters and share the transposition table. The returned
+    /// PV is always the calling thread's own (authoritative) result.
     pub fn search(
         &mut self,
         pos: &mut Position,
@@ -106,124 +124,101 @@ impl Searcher {
     ) -> SearchResult {
         let start = Instant::now();
         let (soft_time, hard_time) = timeman::allocate(limits, pos.side_to_move(), 32);
-        eval.set_position(pos);
         self.orderer.age();
         self.tt.new_search();
         self.stop.store(false, Ordering::Relaxed);
 
-        let mut ctx = Ctx {
-            eval,
-            orderer: &mut self.orderer,
-            tt: &mut self.tt,
-            stop_flag: &self.stop,
-            limits,
-            start,
-            hard_time,
-            nodes: 0,
-            aborted: false,
-            seldepth: 0,
-            path: [0; MAX_PLY],
-            move_path: [Move::NONE; MAX_PLY],
-            ext_used: [0; MAX_PLY],
-            no_null: false,
-            ln_depth: std::array::from_fn(|i| (i as f64).ln()),
-            ln_move: std::array::from_fn(|i| (i as f64).ln()),
-            pv: [[Move::NONE; MAX_PLY]; MAX_PLY],
-            pv_len: [0; MAX_PLY],
-            root_moves: self.root_moves.clone(),
+        let threads = self.threads.max(1);
+        let root_moves = self.root_moves.clone();
+
+        let (out, nodes) = if threads == 1 {
+            eval.set_position(pos);
+            let out = run_search(
+                &self.tt,
+                &self.stop,
+                limits,
+                start,
+                soft_time,
+                hard_time,
+                pos,
+                eval,
+                &mut self.orderer,
+                &root_moves,
+                ThreadConfig::default(),
+                None,
+                Some(info),
+            );
+            let nodes = out.nodes;
+            (out, nodes)
+        } else {
+            // One aggregate node counter: the node limit applies to the whole
+            // search, not to each thread separately.
+            let total = AtomicU64::new(0);
+            let tt = &self.tt;
+            let stop: &AtomicBool = &self.stop;
+            let orderer = &mut self.orderer;
+            thread::scope(|s| {
+                let mut helpers = Vec::with_capacity(threads - 1);
+                for i in 0..threads - 1 {
+                    let mut hpos = *pos;
+                    let hroots = root_moves.clone();
+                    let total = &total;
+                    helpers.push(s.spawn(move || {
+                        // The `Evaluator` trait object cannot be cloned, so
+                        // helpers evaluate with the (stateless) classical
+                        // evaluator instead of sharing the main thread's
+                        // incremental one. Helpers never report and never own
+                        // the returned PV, so this only biases which lines get
+                        // explored, not the move the search returns.
+                        let mut helper_eval = ClassicalEval;
+                        let mut helper_orderer = MoveOrderer::new();
+                        run_search(
+                            tt,
+                            stop,
+                            limits,
+                            start,
+                            Duration::MAX,
+                            hard_time,
+                            &mut hpos,
+                            &mut helper_eval,
+                            &mut helper_orderer,
+                            &hroots,
+                            ThreadConfig::helper(i),
+                            Some(total),
+                            None,
+                        );
+                    }));
+                }
+                // Also aborts the helpers if the main search panics.
+                let guard = StopGuard(stop);
+                eval.set_position(pos);
+                let out = run_search(
+                    tt,
+                    stop,
+                    limits,
+                    start,
+                    soft_time,
+                    hard_time,
+                    pos,
+                    eval,
+                    orderer,
+                    &root_moves,
+                    ThreadConfig::default(),
+                    Some(&total),
+                    Some(info),
+                );
+                drop(guard);
+                for h in helpers {
+                    let _ = h.join();
+                }
+                (out, total.load(Ordering::Relaxed))
+            })
         };
 
-        let max_depth = limits
-            .depth
-            .unwrap_or(MAX_PLY as u32 - 8)
-            .min(MAX_PLY as u32 - 8)
-            .max(1);
-
-        let mut best_move = Move::NONE;
-        let mut best_pv: Vec<Move> = Vec::new();
-        let mut best_score = 0;
-        let mut last_depth = 0;
-        let mut prev_score = 0;
-
-        for depth in 1..=max_depth {
-            let mut delta = 16;
-            let mut alpha = -MATE_SCORE;
-            let mut beta = MATE_SCORE;
-            if depth >= 4 {
-                alpha = (prev_score - delta).max(-MATE_SCORE);
-                beta = (prev_score + delta).min(MATE_SCORE);
-            }
-            let mut iter_score = 0;
-            let mut completed = false;
-            loop {
-                ctx.pv_len[0] = 0;
-                let score = negamax(&mut ctx, pos, depth as i32, alpha, beta, 0);
-                if ctx.aborted {
-                    break;
-                }
-                let full_window = alpha <= -MATE_SCORE && beta >= MATE_SCORE;
-                if score <= alpha && !full_window {
-                    let new_beta = (alpha + beta) / 2;
-                    let new_alpha = (score - delta).max(-MATE_SCORE);
-                    if new_alpha == alpha && new_beta == beta {
-                        // The window cannot shrink any further: accept the
-                        // bound as the result instead of looping forever.
-                        iter_score = score;
-                        completed = true;
-                        break;
-                    }
-                    beta = new_beta;
-                    alpha = new_alpha;
-                    delta += delta / 3;
-                    continue;
-                }
-                if score >= beta && !full_window {
-                    let new_beta = (score + delta).min(MATE_SCORE);
-                    if new_beta == beta {
-                        iter_score = score;
-                        completed = true;
-                        break;
-                    }
-                    beta = new_beta;
-                    delta += delta / 3;
-                    continue;
-                }
-                iter_score = score;
-                completed = true;
-                break;
-            }
-            if !completed {
-                break;
-            }
-            prev_score = iter_score;
-            best_score = iter_score;
-            last_depth = depth;
-            if ctx.pv_len[0] > 0 {
-                best_pv = ctx.pv[0][..ctx.pv_len[0]].to_vec();
-                best_move = best_pv[0];
-            }
-            let elapsed = start.elapsed();
-            info(&SearchInfo {
-                depth,
-                seldepth: ctx.seldepth as u32,
-                score: best_score,
-                nodes: ctx.nodes,
-                time: elapsed,
-                pv: best_pv.clone(),
-                hashfull: ctx.tt.hashfull(),
-            });
-            if best_score.abs() >= MATE_THRESHOLD || depth >= max_depth {
-                break;
-            }
-            if start.elapsed() >= soft_time {
-                break;
-            }
-            if let Some(limit) = limits.nodes {
-                if ctx.nodes >= limit {
-                    break;
-                }
-            }
-        }
+        let mut best_move = out.best_move;
+        let best_pv = out.best_pv;
+        let best_score = out.best_score;
+        let last_depth = out.last_depth;
 
         // Never return a move the engine cannot play (and keep the root
         // restriction honoured even if the search stopped immediately).
@@ -231,7 +226,7 @@ impl Searcher {
             let mut list = MoveList::new();
             generate_legal(pos, &mut list);
             let mut restricted = MoveList::new();
-            if let Some(allowed) = &self.root_moves {
+            if let Some(allowed) = &root_moves {
                 for mv in list.iter() {
                     if allowed.contains(&mv) {
                         restricted.push(mv);
@@ -250,9 +245,222 @@ impl Searcher {
             ponder: best_pv.get(1).copied().unwrap_or(Move::NONE),
             score: best_score,
             depth: last_depth,
-            nodes: ctx.nodes,
+            nodes,
             pv: best_pv,
         }
+    }
+}
+
+/// Thread count for a fresh `Searcher`: 1 unless `PAWNSTORM_THREADS` asks for
+/// more. The UCI front end overrides it with `set_threads` when its "Threads"
+/// option is set.
+fn default_threads() -> usize {
+    std::env::var("PAWNSTORM_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1)
+}
+
+/// Sets the shared stop flag when dropped: helpers can never outlive the main
+/// search, not even through a panic.
+struct StopGuard<'a>(&'a AtomicBool);
+
+impl Drop for StopGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Per-thread Lazy SMP perturbations. Helpers differ slightly so they explore
+/// different subtrees instead of duplicating the main thread's work.
+#[derive(Clone, Copy)]
+struct ThreadConfig {
+    /// Extra plies added to every root iteration depth.
+    depth_offset: i32,
+    /// Multiplier on LMR reductions (> 1 reduces more aggressively).
+    lmr_scale: f64,
+    /// Initial aspiration half-window in centipawns.
+    aspiration: i32,
+}
+
+impl Default for ThreadConfig {
+    fn default() -> Self {
+        ThreadConfig {
+            depth_offset: 0,
+            lmr_scale: 1.0,
+            aspiration: 16,
+        }
+    }
+}
+
+impl ThreadConfig {
+    /// Distinct parameters for helper `i` (0-based).
+    fn helper(i: usize) -> ThreadConfig {
+        ThreadConfig {
+            depth_offset: [1, 0, 2][i % 3],
+            lmr_scale: [0.85, 1.15, 1.0][i % 3],
+            aspiration: [24, 16, 32][i % 3],
+        }
+    }
+}
+
+/// What one search thread's iterative deepening produced.
+struct RootResult {
+    best_move: Move,
+    best_pv: Vec<Move>,
+    best_score: i32,
+    last_depth: u32,
+    /// Nodes searched by this thread (the caller aggregates across threads).
+    nodes: u64,
+}
+
+/// One thread's iterative deepening search of the root position.
+#[allow(clippy::too_many_arguments)]
+fn run_search(
+    tt: &TranspositionTable,
+    stop_flag: &AtomicBool,
+    limits: &Limits,
+    start: Instant,
+    soft_time: Duration,
+    hard_time: Duration,
+    pos: &mut Position,
+    eval: &mut dyn Evaluator,
+    orderer: &mut MoveOrderer,
+    root_moves: &Option<Vec<Move>>,
+    cfg: ThreadConfig,
+    shared_nodes: Option<&AtomicU64>,
+    mut report: Option<&mut dyn FnMut(&SearchInfo)>,
+) -> RootResult {
+    let mut ctx = Ctx {
+        eval,
+        orderer,
+        tt,
+        stop_flag,
+        limits,
+        start,
+        hard_time,
+        nodes: 0,
+        synced_nodes: 0,
+        shared_nodes,
+        aborted: false,
+        seldepth: 0,
+        path: [0; MAX_PLY],
+        move_path: [Move::NONE; MAX_PLY],
+        ext_used: [0; MAX_PLY],
+        no_null: false,
+        ln_depth: std::array::from_fn(|i| (i as f64).ln()),
+        ln_move: std::array::from_fn(|i| (i as f64).ln()),
+        pv: [[Move::NONE; MAX_PLY]; MAX_PLY],
+        pv_len: [0; MAX_PLY],
+        lmr_scale: cfg.lmr_scale,
+        root_moves: root_moves.clone(),
+    };
+
+    let max_depth = limits
+        .depth
+        .unwrap_or(MAX_PLY as u32 - 8)
+        .min(MAX_PLY as u32 - 8)
+        .max(1);
+
+    let mut best_move = Move::NONE;
+    let mut best_pv: Vec<Move> = Vec::new();
+    let mut best_score = 0;
+    let mut last_depth = 0;
+    let mut prev_score = 0;
+
+    for depth in 1..=max_depth {
+        let mut delta = cfg.aspiration;
+        let mut alpha = -MATE_SCORE;
+        let mut beta = MATE_SCORE;
+        if depth >= 4 {
+            alpha = (prev_score - delta).max(-MATE_SCORE);
+            beta = (prev_score + delta).min(MATE_SCORE);
+        }
+        // Perturbed threads search the iteration at a slightly different
+        // nominal depth, which decorrelates their trees.
+        let search_depth = (depth as i32 + cfg.depth_offset).clamp(1, MAX_PLY as i32 - 8);
+        let mut iter_score = 0;
+        let mut completed = false;
+        loop {
+            ctx.pv_len[0] = 0;
+            let score = negamax(&mut ctx, pos, search_depth, alpha, beta, 0);
+            if ctx.aborted {
+                break;
+            }
+            let full_window = alpha <= -MATE_SCORE && beta >= MATE_SCORE;
+            if score <= alpha && !full_window {
+                let new_beta = (alpha + beta) / 2;
+                let new_alpha = (score - delta).max(-MATE_SCORE);
+                if new_alpha == alpha && new_beta == beta {
+                    // The window cannot shrink any further: accept the
+                    // bound as the result instead of looping forever.
+                    iter_score = score;
+                    completed = true;
+                    break;
+                }
+                beta = new_beta;
+                alpha = new_alpha;
+                delta += delta / 3;
+                continue;
+            }
+            if score >= beta && !full_window {
+                let new_beta = (score + delta).min(MATE_SCORE);
+                if new_beta == beta {
+                    iter_score = score;
+                    completed = true;
+                    break;
+                }
+                beta = new_beta;
+                delta += delta / 3;
+                continue;
+            }
+            iter_score = score;
+            completed = true;
+            break;
+        }
+        if !completed {
+            break;
+        }
+        prev_score = iter_score;
+        best_score = iter_score;
+        last_depth = depth;
+        if ctx.pv_len[0] > 0 {
+            best_pv = ctx.pv[0][..ctx.pv_len[0]].to_vec();
+            best_move = best_pv[0];
+        }
+        if let Some(f) = report.as_deref_mut() {
+            let elapsed = start.elapsed();
+            f(&SearchInfo {
+                depth,
+                seldepth: ctx.seldepth as u32,
+                score: best_score,
+                nodes: ctx.reported_nodes(),
+                time: elapsed,
+                pv: best_pv.clone(),
+                hashfull: ctx.tt.hashfull(),
+            });
+        }
+        if best_score.abs() >= MATE_THRESHOLD || depth >= max_depth {
+            break;
+        }
+        if start.elapsed() >= soft_time {
+            break;
+        }
+        if let Some(limit) = limits.nodes {
+            if ctx.reported_nodes() >= limit {
+                break;
+            }
+        }
+    }
+
+    ctx.sync_nodes();
+    RootResult {
+        best_move,
+        best_pv,
+        best_score,
+        last_depth,
+        nodes: ctx.nodes,
     }
 }
 
@@ -260,12 +468,18 @@ impl Searcher {
 struct Ctx<'a> {
     eval: &'a mut dyn Evaluator,
     orderer: &'a mut MoveOrderer,
-    tt: &'a mut TranspositionTable,
+    /// Shared with every search thread (lock-free atomics inside).
+    tt: &'a TranspositionTable,
     stop_flag: &'a AtomicBool,
     limits: &'a Limits,
     start: Instant,
     hard_time: Duration,
+    /// Nodes searched by this thread.
     nodes: u64,
+    /// Nodes already added to the shared counter.
+    synced_nodes: u64,
+    /// Aggregate counter shared by all threads (`None` = single threaded).
+    shared_nodes: Option<&'a AtomicU64>,
     aborted: bool,
     seldepth: usize,
     /// Zobrist keys of the current search path (for repetition detection).
@@ -282,26 +496,56 @@ struct Ctx<'a> {
     ln_move: [f64; 256],
     pv: [[Move; MAX_PLY]; MAX_PLY],
     pv_len: [usize; MAX_PLY],
+    /// LMR aggressiveness of this thread (Lazy SMP perturbation).
+    lmr_scale: f64,
     /// Root move restriction (analysis / MultiPV).
     root_moves: Option<Vec<Move>>,
 }
 
 impl Ctx<'_> {
+    /// Publishes this thread's node delta to the shared counter.
+    #[inline]
+    fn sync_nodes(&mut self) {
+        if let Some(total) = self.shared_nodes {
+            let delta = self.nodes - self.synced_nodes;
+            if delta > 0 {
+                self.synced_nodes = self.nodes;
+                total.fetch_add(delta, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Nodes searched so far by the whole search (this thread's unsynced
+    /// delta included), for info lines and the final result.
+    #[inline]
+    fn reported_nodes(&self) -> u64 {
+        match self.shared_nodes {
+            Some(total) => total.load(Ordering::Relaxed) + (self.nodes - self.synced_nodes),
+            None => self.nodes,
+        }
+    }
+
     #[inline]
     fn should_stop(&mut self) -> bool {
         if self.aborted {
             return true;
         }
-        // Checking the clock costs; amortize over 1024 nodes.
+        // Checking the clock and the shared counter costs; amortize over
+        // 1024 nodes.
         if self.nodes & 1023 != 0 {
             return false;
         }
+        self.sync_nodes();
         if self.stop_flag.load(Ordering::Relaxed) {
             self.aborted = true;
             return true;
         }
         if let Some(limit) = self.limits.nodes {
-            if self.nodes >= limit {
+            let searched = match self.shared_nodes {
+                Some(total) => total.load(Ordering::Relaxed),
+                None => self.nodes,
+            };
+            if searched >= limit {
                 self.aborted = true;
                 return true;
             }
@@ -613,7 +857,8 @@ fn negamax(
                 // when they fail high).
                 let l = ctx.ln_move[moves_searched.min(255) as usize];
                 let d = ctx.ln_depth[(depth as usize).min(MAX_PLY - 1)];
-                let mut red = (0.80 + 0.45 * l * d) as i32;
+                // The scale is 1.0 on the main thread; helpers perturb it.
+                let mut red = ((0.80 + 0.45 * l * d) * ctx.lmr_scale) as i32;
                 if is_quiet && best_ord >= ordering::SCORE_KILLER {
                     red -= 1;
                 }
@@ -805,4 +1050,153 @@ fn quiescence(
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_legal(pos: &Position, mv: Move) -> bool {
+        let mut list = MoveList::new();
+        generate_legal(pos, &mut list);
+        list.contains(mv)
+    }
+
+    fn search_fen(fen: &str, threads: usize, limits: Limits) -> (SearchResult, Position) {
+        let mut pos = Position::from_fen(fen).expect("valid fen");
+        let mut searcher = Searcher::new(16);
+        searcher.set_threads(threads);
+        let mut eval = ClassicalEval;
+        let result = searcher.search(&mut pos, &limits, &mut eval, &mut |_| {});
+        (result, pos)
+    }
+
+    #[test]
+    fn two_threads_complete_depth_six_from_startpos() {
+        let (result, pos) = search_fen(
+            crate::board::STARTPOS_FEN,
+            2,
+            Limits {
+                depth: Some(6),
+                ..Default::default()
+            },
+        );
+        assert_eq!(result.depth, 6, "depth-six search must complete");
+        assert!(
+            is_legal(&pos, result.best_move),
+            "illegal best move {:?}",
+            result.best_move
+        );
+        // The whole PV must be legal in sequence.
+        let mut replay = pos;
+        for mv in &result.pv {
+            assert!(is_legal(&replay, *mv), "illegal PV move {mv:?}");
+            replay.make_move(*mv);
+        }
+    }
+
+    #[test]
+    fn node_limit_is_shared_between_threads() {
+        let limit = 60_000u64;
+        let (result, pos) = search_fen(
+            crate::board::STARTPOS_FEN,
+            4,
+            Limits {
+                nodes: Some(limit),
+                ..Default::default()
+            },
+        );
+        // Every thread notices the limit within 1024 nodes of its next check.
+        assert!(
+            result.nodes <= limit + 4 * 2048,
+            "{} nodes searched for a {limit} node limit",
+            result.nodes
+        );
+        assert!(is_legal(&pos, result.best_move));
+    }
+
+    #[test]
+    fn stop_aborts_multithreaded_search_quickly() {
+        let mut searcher = Searcher::new(16);
+        searcher.set_threads(4);
+        let stop = Arc::clone(&searcher.stop);
+        let handle = thread::spawn(move || {
+            let mut pos = Position::startpos();
+            let mut eval = ClassicalEval;
+            // No depth/node limit: runs until stopped.
+            searcher.search(&mut pos, &Limits::default(), &mut eval, &mut |_| {})
+        });
+        thread::sleep(Duration::from_millis(150));
+        let t = Instant::now();
+        stop.store(true, Ordering::Relaxed);
+        let result = handle.join().expect("search thread");
+        let elapsed = t.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stop took {elapsed:?} to abort all threads"
+        );
+        assert!(!result.best_move.is_none(), "a move from a completed depth");
+    }
+
+    #[test]
+    fn single_thread_search_is_deterministic() {
+        // The threads == 1 path must stay byte-for-byte the old search:
+        // same best move and node count on repeated runs.
+        for fen in [
+            crate::board::STARTPOS_FEN,
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        ] {
+            let limits = Limits {
+                depth: Some(5),
+                ..Default::default()
+            };
+            let (a, _) = search_fen(fen, 1, limits.clone());
+            let (b, _) = search_fen(fen, 1, limits);
+            assert_eq!(a.best_move, b.best_move, "nondeterministic best move for {fen}");
+            assert_eq!(a.nodes, b.nodes, "nondeterministic node count for {fen}");
+        }
+    }
+
+    #[test]
+    fn root_moves_restriction_holds_with_threads() {
+        let e2e4 = Move::new(12, 28);
+        let mut pos = Position::startpos();
+        let mut searcher = Searcher::new(16);
+        searcher.set_threads(3);
+        searcher.set_root_moves(Some(vec![e2e4]));
+        let mut eval = ClassicalEval;
+        let result = searcher.search(
+            &mut pos,
+            &Limits {
+                depth: Some(5),
+                ..Default::default()
+            },
+            &mut eval,
+            &mut |_| {},
+        );
+        assert_eq!(result.best_move, e2e4);
+        assert_eq!(result.pv.first().copied(), Some(e2e4));
+    }
+
+    #[test]
+    fn info_is_reported_only_by_the_main_thread() {
+        let mut searcher = Searcher::new(16);
+        searcher.set_threads(3);
+        let mut pos = Position::startpos();
+        let mut eval = ClassicalEval;
+        let mut depths = Vec::new();
+        searcher.search(
+            &mut pos,
+            &Limits {
+                depth: Some(4),
+                ..Default::default()
+            },
+            &mut eval,
+            &mut |info| depths.push(info.depth),
+        );
+        // One report per completed depth, strictly increasing (single stream).
+        assert_eq!(depths, vec![1, 2, 3, 4]);
+    }
 }

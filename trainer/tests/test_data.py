@@ -580,6 +580,60 @@ class ReplayBufferTests(unittest.TestCase):
             batch = buffer.sample_batch(4, np.random.default_rng(0))
             self.assertEqual(tuple(batch["features"].shape), (4, 64))
 
+    def test_prefetch_matches_sample_batch(self) -> None:
+        import torch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shards, _ = self._make_dir(Path(tmp))
+            buffer = ReplayBuffer(shards)
+            direct = ReplayBuffer(shards)
+            rng = np.random.default_rng(5)
+            expected = [direct.sample_batch(8, rng) for _ in range(4)]
+
+            stream = buffer.prefetch(8, rng=5, depth=2)
+            try:
+                for want in expected:
+                    got = next(stream)
+                    for key, tensor in want.items():
+                        torch.testing.assert_close(got[key], tensor)
+            finally:
+                stream.close()
+
+    def test_prefetch_with_default_rng_and_early_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shards, _ = self._make_dir(Path(tmp))
+            buffer = ReplayBuffer(shards)
+            stream = buffer.prefetch(4)
+            batch = next(stream)
+            self.assertEqual(tuple(batch["features"].shape), (4, 64))
+            # Closing stops the worker; this must return promptly.
+            stream.close()
+
+    def test_prefetch_propagates_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            buffer = ReplayBuffer(Path(tmp))
+            stream = buffer.prefetch(4)
+            with self.assertRaises(ValueError):
+                next(stream)
+            with self.assertRaises(ValueError):
+                next(buffer.prefetch(0))
+
+    def test_sample_batch_many_shards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shards = Path(tmp) / "shards"
+            shards.mkdir()
+            for i in range(6):
+                base = STARTPOS if i % 2 == 0 else AFTER_E4
+                write_shard(shards / f"gen000-w{i}.bin", shard_records(base, i * 100, 5))
+            buffer = ReplayBuffer(shards)
+            self.assertEqual(len(buffer), 30)
+            expected = set()
+            for arrays in buffer.shard_batches():
+                expected.update(tuple(row) for row in arrays["features"].tolist())
+            batch = buffer.sample_batch(128, np.random.default_rng(3))
+            rows = {tuple(row) for row in batch["features"].numpy().tolist()}
+            self.assertTrue(rows <= expected)
+
     def test_invalid_header_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             shards = Path(tmp) / "shards"

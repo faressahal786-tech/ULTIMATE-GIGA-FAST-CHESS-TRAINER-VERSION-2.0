@@ -166,12 +166,12 @@ fn attacks_by(
     } else {
         ((pawns & !FILE_A) >> 9) | ((pawns & !FILE_H) >> 7)
     };
-    let mut pieces = pos.pieces[KNIGHT - 1] & their;
+    let k = (pos.kings[them ^ 1] & 63) as usize;
+    let mut pieces = pos.pieces[KNIGHT - 1] & their & t.zone_knight[k];
     while pieces != 0 {
         att |= t.knight[(pop_lsb(&mut pieces) & 63) as usize];
     }
     att |= t.king[(pos.kings[them] & 63) as usize];
-    let k = (pos.kings[them ^ 1] & 63) as usize;
     let (zone_b, zone_r) = (t.zone_bishop[k], t.zone_rook[k]);
     pieces = (pos.pieces[BISHOP - 1] | pos.pieces[QUEEN - 1]) & their & zone_b;
     while pieces != 0 {
@@ -232,14 +232,13 @@ fn castling_legal(pos: &Position, mv: Move, danger: Bitboard, occ: Bitboard) -> 
 /// directly; the captured pawn is also removed from the enemy occupancy
 /// because leaper attacks depend on piece locations, not on occupancy.
 #[inline]
-fn en_passant_legal(pos: &Position, from: u8, to: u8) -> bool {
+fn en_passant_legal(t: &magics::AttackTables, pos: &Position, from: u8, to: u8) -> bool {
     let us = pos.side as usize;
     let them = us ^ 1;
     let ksq = pos.kings[us];
     let cap_sq = if us == WHITE { to - 8 } else { to + 8 };
     let occ = (pos.occupancy() ^ bb(from) ^ bb(cap_sq)) | bb(to);
     let their = pos.colors[them] ^ bb(cap_sq);
-    let t = magics::tables();
     let k = (ksq & 63) as usize;
     let attackers = (t.pawn[us][k] & pos.pieces[PAWN - 1] & their)
         | (t.knight[k] & pos.pieces[KNIGHT - 1])
@@ -253,10 +252,10 @@ fn en_passant_legal(pos: &Position, from: u8, to: u8) -> bool {
 fn push_pawn_move(list: &mut MoveList, from: u8, to: u8) {
     if rank_of(to) == 0 || rank_of(to) == 7 {
         for promo in [QUEEN, ROOK, BISHOP, KNIGHT] {
-            list.push(Move::with_promo(from, to, promo as u8));
+            list.push_unchecked(Move::with_promo(from, to, promo as u8));
         }
     } else {
-        list.push(Move::new(from, to));
+        list.push_unchecked(Move::new(from, to));
     }
 }
 
@@ -283,51 +282,37 @@ fn push_pawn_set(list: &mut MoveList, mut tos: Bitboard, from_delta: i8, promo_m
     }
 }
 
-/// Pin lines for the pinned pieces of one side. A piece can be pinned once
-/// and pins lie on the eight king rays, so eight entries always suffice.
-const MAX_PINS: usize = 8;
-
+/// Pin lines for the pinned pieces of one side, indexed by square.
+///
+/// `lines[sq]` is only initialized for squares in `pinned` (a piece can be
+/// pinned along one line at most), so the array is never zeroed: pin lookups
+/// are O(1) and the common no-pin node pays nothing.
 struct Pins {
-    squares: [MaybeUninit<u8>; MAX_PINS],
-    lines: [MaybeUninit<Bitboard>; MAX_PINS],
-    len: usize,
+    pinned: Bitboard,
+    lines: [MaybeUninit<Bitboard>; 64],
 }
 
 impl Pins {
     #[inline]
     fn new() -> Pins {
-        // Entries past `len` stay uninitialized: pins are rare, so zeroing
-        // the arrays on every node would be pure waste.
         Pins {
-            squares: [MaybeUninit::uninit(); MAX_PINS],
-            lines: [MaybeUninit::uninit(); MAX_PINS],
-            len: 0,
+            pinned: 0,
+            lines: [MaybeUninit::uninit(); 64],
         }
     }
 
     #[inline]
     fn push(&mut self, sq: u8, line: Bitboard) {
-        debug_assert!(self.len < MAX_PINS);
-        if self.len < MAX_PINS {
-            self.squares[self.len].write(sq);
-            self.lines[self.len].write(line);
-            self.len += 1;
-        }
+        self.pinned |= bb(sq);
+        self.lines[sq as usize].write(line);
     }
 
     /// The pin line of `sq` (only called for pinned squares).
     #[inline]
     fn line(&self, sq: u8) -> Bitboard {
-        let mut i = 0;
-        while i < self.len {
-            // SAFETY: the first `len` entries are initialized by push.
-            if unsafe { self.squares[i].assume_init() } == sq {
-                return unsafe { self.lines[i].assume_init() };
-            }
-            i += 1;
-        }
-        debug_assert!(false, "line() on an unpinned square");
-        0
+        debug_assert!(self.pinned & bb(sq) != 0, "line() on an unpinned square");
+        // SAFETY: every square in `pinned` got its line written by push.
+        unsafe { self.lines[sq as usize].assume_init() }
     }
 }
 
@@ -365,7 +350,7 @@ fn generate<const NOISY: bool>(pos: &Position, list: &mut MoveList) {
         king_targets &= their;
     }
     while king_targets != 0 {
-        list.push(Move::new(ksq, pop_lsb(&mut king_targets)));
+        list.push_unchecked(Move::new(ksq, pop_lsb(&mut king_targets)));
     }
 
     // Castling (a quiet move, fully validated).
@@ -374,11 +359,11 @@ fn generate<const NOISY: bool>(pos: &Position, list: &mut MoveList) {
         if ksq == king_home {
             let mv = Move::new(king_home, king_home + 2);
             if castling_legal(pos, mv, danger, occ) {
-                list.push(mv);
+                list.push_unchecked(mv);
             }
             let mv = Move::new(king_home, king_home - 2);
             if castling_legal(pos, mv, danger, occ) {
-                list.push(mv);
+                list.push_unchecked(mv);
             }
         }
     }
@@ -389,7 +374,7 @@ fn generate<const NOISY: bool>(pos: &Position, list: &mut MoveList) {
     } else {
         0
     };
-    if checkers.count_ones() > 1 {
+    if checkers & checkers.wrapping_sub(1) != 0 {
         // Double check: only king moves can escape.
         return;
     }
@@ -402,7 +387,6 @@ fn generate<const NOISY: bool>(pos: &Position, list: &mut MoveList) {
     // Pinned pieces and the line each may move along.
     let rook_queens = (pos.pieces[ROOK - 1] | pos.pieces[QUEEN - 1]) & their;
     let bishop_queens = (pos.pieces[BISHOP - 1] | pos.pieces[QUEEN - 1]) & their;
-    let mut pinned = 0;
     let mut pins = Pins::new();
     let mut snipers =
         (t.rook_empty[(ksq & 63) as usize] & rook_queens) | (t.bishop_empty[(ksq & 63) as usize] & bishop_queens);
@@ -411,11 +395,10 @@ fn generate<const NOISY: bool>(pos: &Position, list: &mut MoveList) {
         let ray = between(ksq, sniper, t);
         let blockers = ray & occ;
         if blockers != 0 && blockers & (blockers - 1) == 0 && blockers & our != 0 {
-            let blocker = lsb(blockers);
-            pinned |= bb(blocker);
-            pins.push(blocker, ray | bb(sniper) | bb(ksq));
+            pins.push(lsb(blockers), ray | bb(sniper) | bb(ksq));
         }
     }
+    let pinned = pins.pinned;
 
     // Pawns: set-wise for the unpinned ones (the common case), one by one for
     // pinned pawns, which must stay on their pin line.
@@ -502,7 +485,7 @@ fn generate<const NOISY: bool>(pos: &Position, list: &mut MoveList) {
         let mut froms = t.pawn[them][to as usize] & pawns;
         while froms != 0 {
             let from = pop_lsb(&mut froms);
-            if en_passant_legal(pos, from, to) {
+            if en_passant_legal(t, pos, from, to) {
                 list.push_unchecked(Move::new(from, to));
             }
         }
@@ -565,7 +548,12 @@ fn generate<const NOISY: bool>(pos: &Position, list: &mut MoveList) {
 /// `promo_mask` expands to four promotion moves.
 #[inline(always)]
 fn set_count(tos: Bitboard, promo_mask: Bitboard) -> usize {
-    (tos.count_ones() + 3 * (tos & promo_mask).count_ones()) as usize
+    let promo = tos & promo_mask;
+    if promo == 0 {
+        tos.count_ones() as usize
+    } else {
+        (tos.count_ones() + 3 * promo.count_ones()) as usize
+    }
 }
 
 /// Counts the legal moves of the side to move without materializing them.
@@ -600,7 +588,7 @@ fn count_legal(pos: &Position) -> usize {
     } else {
         0
     };
-    if checkers.count_ones() > 1 {
+    if checkers & checkers.wrapping_sub(1) != 0 {
         return count;
     }
     let target = if checkers != 0 {
@@ -609,7 +597,6 @@ fn count_legal(pos: &Position) -> usize {
         !our
     };
 
-    let mut pinned = 0;
     let mut pins = Pins::new();
     let rook_queens = (pos.pieces[ROOK - 1] | pos.pieces[QUEEN - 1]) & their;
     let bishop_queens = (pos.pieces[BISHOP - 1] | pos.pieces[QUEEN - 1]) & their;
@@ -620,11 +607,10 @@ fn count_legal(pos: &Position) -> usize {
         let ray = between(ksq, sniper, t);
         let blockers = ray & occ;
         if blockers != 0 && blockers & (blockers - 1) == 0 && blockers & our != 0 {
-            let blocker = lsb(blockers);
-            pinned |= bb(blocker);
-            pins.push(blocker, ray | bb(sniper) | bb(ksq));
+            pins.push(lsb(blockers), ray | bb(sniper) | bb(ksq));
         }
     }
+    let pinned = pins.pinned;
 
     // Pawns: set-wise for the unpinned ones, promotions expanded by four.
     let pawns = pos.pieces[PAWN - 1] & our;
@@ -687,7 +673,7 @@ fn count_legal(pos: &Position) -> usize {
         let mut froms = t.pawn[them][to as usize] & pawns;
         while froms != 0 {
             let from = pop_lsb(&mut froms);
-            if en_passant_legal(pos, from, to) {
+            if en_passant_legal(t, pos, from, to) {
                 count += 1;
             }
         }
@@ -899,8 +885,12 @@ struct FastUndo {
 
 /// `Position::make_move` without zobrist/halfmove/fullmove bookkeeping, for
 /// perft. Must keep every field move generation reads up to date.
+///
+/// With `LEAF` the castling rights are left untouched: a leaf position is
+/// only counted, and `castling_legal` re-verifies the rook, the empty path
+/// and the king square, so stale rights can never accept an illegal castle.
 #[inline]
-fn make_move_fast(pos: &mut Position, mv: Move) -> FastUndo {
+fn make_move_fast<const LEAF: bool>(pos: &mut Position, mv: Move) -> FastUndo {
     let from = mv.from() as usize;
     let to = mv.to() as usize;
     let us = pos.side as usize;
@@ -908,6 +898,31 @@ fn make_move_fast(pos: &mut Position, mv: Move) -> FastUndo {
     let pt = piece_type(pc);
     let from_bb = 1u64 << from;
     let to_bb = 1u64 << to;
+
+    // Quiet non-pawn, non-king moves (the most common kind) take a
+    // straight-line path: one combined XOR mask updates both bitboards.
+    if pt != PAWN && pt != KING && pos.mailbox[to] == 0 {
+        let prev_ep = pos.ep;
+        let prev_castling = pos.castling;
+        pos.mailbox[from] = 0;
+        pos.mailbox[to] = pc;
+        let delta = from_bb | to_bb;
+        pos.pieces[pt - 1] ^= delta;
+        pos.colors[us] ^= delta;
+        if !LEAF && prev_castling != 0 {
+            pos.castling &= PERFT_CASTLE_MASK[from] & PERFT_CASTLE_MASK[to];
+        }
+        if prev_ep != NO_SQUARE {
+            pos.ep = NO_SQUARE;
+        }
+        pos.side ^= 1;
+        return FastUndo {
+            captured: 0,
+            cap_sq: to as u8,
+            castling: prev_castling,
+            ep: prev_ep,
+        };
+    }
 
     let cap_sq = if pt == PAWN && to == pos.ep as usize {
         if us == WHITE {
@@ -947,14 +962,9 @@ fn make_move_fast(pos: &mut Position, mv: Move) -> FastUndo {
     } else {
         pos.pieces[pt - 1] = (pos.pieces[pt - 1] ^ from_bb) | to_bb;
     }
+    // A promotion keeps the color, so the moving piece's color never changes.
     let c = piece_color(pc);
-    let cnew = piece_color(new_pc);
-    if c == cnew {
-        pos.colors[c] = (pos.colors[c] ^ from_bb) | to_bb;
-    } else {
-        pos.colors[c] &= !from_bb;
-        pos.colors[cnew] |= to_bb;
-    }
+    pos.colors[c] = (pos.colors[c] ^ from_bb) | to_bb;
 
     if pt == KING {
         if from.abs_diff(to) == 2 {
@@ -974,7 +984,7 @@ fn make_move_fast(pos: &mut Position, mv: Move) -> FastUndo {
         pos.kings[us] = to as u8;
     }
 
-    if pos.castling != 0 {
+    if !LEAF && pos.castling != 0 {
         pos.castling &= PERFT_CASTLE_MASK[from] & PERFT_CASTLE_MASK[to];
     }
     if pt == PAWN {
@@ -991,6 +1001,7 @@ fn make_move_fast(pos: &mut Position, mv: Move) -> FastUndo {
 }
 
 /// Undoes `make_move_fast`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 fn unmake_move_fast(pos: &mut Position, mv: Move, undo: FastUndo) {
     pos.side ^= 1;
@@ -1027,14 +1038,9 @@ fn unmake_move_fast(pos: &mut Position, mv: Move, undo: FastUndo) {
     } else {
         pos.pieces[pt - 1] = (pos.pieces[pt - 1] ^ to_bb) | from_bb;
     }
+    // A promotion keeps the color, so this is the same color as `orig`.
     let c = piece_color(pc);
-    let corig = piece_color(orig);
-    if c == corig {
-        pos.colors[c] = (pos.colors[c] ^ to_bb) | from_bb;
-    } else {
-        pos.colors[c] &= !to_bb;
-        pos.colors[corig] |= from_bb;
-    }
+    pos.colors[c] = (pos.colors[c] ^ to_bb) | from_bb;
 
     if undo.captured != 0 {
         let sq = undo.cap_sq as usize;
@@ -1064,11 +1070,26 @@ pub fn perft(pos: &mut Position, depth: u32) -> u64 {
     generate_legal(pos, &mut list);
     let mut nodes = 0;
     let mut i = 0;
+    if depth == 2 {
+        // The children of a depth-2 node are only read by count_legal, so a
+        // stack copy of the position replaces make/unmake: no undo
+        // bookkeeping and no unmake at all.
+        while i < list.len() {
+            let mv = list.get_unchecked(i);
+            let mut child = *pos;
+            make_move_fast::<true>(&mut child, mv);
+            nodes += count_legal(&child) as u64;
+            i += 1;
+        }
+        return nodes;
+    }
     while i < list.len() {
         let mv = list.get_unchecked(i);
-        let undo = make_move_fast(pos, mv);
-        nodes += perft(pos, depth - 1);
-        unmake_move_fast(pos, mv, undo);
+        // The child is a stack copy: `pos` itself is never mutated, so no
+        // unmake is needed on the way back up.
+        let mut child = *pos;
+        make_move_fast::<false>(&mut child, mv);
+        nodes += perft(&mut child, depth - 1);
         i += 1;
     }
     nodes
@@ -1134,7 +1155,7 @@ mod tests {
                     let original = pos;
                     let mut reference = pos;
                     reference.make_move(mv);
-                    let undo = make_move_fast(&mut pos, mv);
+                    let undo = make_move_fast::<false>(&mut pos, mv);
                     assert_eq!(pos.mailbox, reference.mailbox, "mailbox {mv:?}");
                     assert_eq!(pos.pieces, reference.pieces, "pieces {mv:?}");
                     assert_eq!(pos.colors, reference.colors, "colors {mv:?}");
@@ -1146,7 +1167,7 @@ mod tests {
                     assert_eq!(pos, original, "unmake {mv:?}");
                 }
                 let mv = list.get(rng.below(list.len() as u32) as usize);
-                make_move_fast(&mut pos, mv);
+                make_move_fast::<false>(&mut pos, mv);
             }
         }
     }

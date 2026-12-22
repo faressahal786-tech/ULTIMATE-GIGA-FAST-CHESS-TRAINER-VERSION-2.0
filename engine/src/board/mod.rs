@@ -9,9 +9,7 @@ pub mod movegen;
 pub use bitboard::*;
 pub use movegen::{generate_legal, generate_noisy, perft, MoveList};
 
-use crate::rng::Rng;
 use std::fmt;
-use std::sync::LazyLock;
 
 pub const NO_SQUARE: u8 = 64;
 
@@ -31,22 +29,22 @@ pub const CASTLE_BK: u8 = 4;
 pub const CASTLE_BQ: u8 = 8;
 
 /// Mailbox piece encoding: `(color << 3) | piece_type`, 0 = empty.
-#[inline]
+#[inline(always)]
 pub const fn make_piece(color: usize, pt: usize) -> u8 {
     ((color as u8) << 3) | pt as u8
 }
 
-#[inline]
+#[inline(always)]
 pub const fn piece_type(p: u8) -> usize {
     (p & 7) as usize
 }
 
-#[inline]
+#[inline(always)]
 pub const fn piece_color(p: u8) -> usize {
     (p >> 3) as usize
 }
 
-#[inline]
+#[inline(always)]
 fn zobrist_piece_index(p: u8) -> usize {
     piece_color(p) * 6 + piece_type(p) - 1
 }
@@ -159,30 +157,52 @@ struct Zobrist {
     pieces: [[u64; 64]; 12],
     side: u64,
     castling: [u64; 16],
-    ep: [u64; 8],
+    /// Indexed by en-passant square; `NO_SQUARE` maps to 0 so updating the
+    /// key is a plain xor of two lookups.
+    ep: [u64; 65],
 }
 
-static ZOBRIST: LazyLock<Zobrist> = LazyLock::new(|| {
-    let mut rng = Rng::new(0x50_57_4E_53_54_4F_52_4D); // "PWNSTORM"
+/// One splitmix64 step. Mirrors `crate::rng::Rng::next_u64`, so the keys are
+/// exactly the sequence the runtime generator would produce.
+const fn splitmix64(state: &mut u64) -> u64 {
+    *state = (*state).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Zobrist keys, evaluated at compile time: no lazy initialization and no
+/// atomic load on the make/unmake hot path.
+static ZOBRIST: Zobrist = {
+    let mut state = 0x50_57_4E_53_54_4F_52_4D; // "PWNSTORM"
     let mut z = Zobrist {
         pieces: [[0; 64]; 12],
-        side: rng.next_u64(),
+        side: splitmix64(&mut state),
         castling: [0; 16],
-        ep: [0; 8],
+        ep: [0; 65],
     };
-    for p in 0..12 {
-        for s in 0..64 {
-            z.pieces[p][s] = rng.next_u64();
+    let mut p = 0;
+    while p < 12 {
+        let mut s = 0;
+        while s < 64 {
+            z.pieces[p][s] = splitmix64(&mut state);
+            s += 1;
         }
+        p += 1;
     }
-    for c in 1..16 {
-        z.castling[c] = rng.next_u64();
+    let mut c = 1;
+    while c < 16 {
+        z.castling[c] = splitmix64(&mut state);
+        c += 1;
     }
-    for f in 0..8 {
-        z.ep[f] = rng.next_u64();
+    let mut e = 0;
+    while e < 64 {
+        z.ep[e] = splitmix64(&mut state);
+        e += 1;
     }
     z
-});
+};
 
 /// Computes the zobrist key of the position from scratch.
 fn compute_key(pos: &Position) -> u64 {
@@ -197,68 +217,9 @@ fn compute_key(pos: &Position) -> u64 {
         key ^= ZOBRIST.side;
     }
     key ^= ZOBRIST.castling[pos.castling as usize];
-    if pos.ep != NO_SQUARE {
-        key ^= ZOBRIST.ep[file_of(pos.ep) as usize];
-    }
+    key ^= ZOBRIST.ep[pos.ep as usize];
     key
 }
-
-// Compile-time leaper attack tables. These are tiny and hot in attackers_to,
-// where going through magics' lazily initialized tables would cost an atomic
-// load per lookup.
-const KNIGHT_DELTAS: [(i8, i8); 8] = [
-    (1, 2),
-    (2, 1),
-    (2, -1),
-    (1, -2),
-    (-1, -2),
-    (-2, -1),
-    (-2, 1),
-    (-1, 2),
-];
-const KING_DELTAS: [(i8, i8); 8] = [
-    (1, 0),
-    (1, 1),
-    (0, 1),
-    (-1, 1),
-    (-1, 0),
-    (-1, -1),
-    (0, -1),
-    (1, -1),
-];
-const WHITE_PAWN_DELTAS: [(i8, i8); 2] = [(1, 1), (-1, 1)];
-const BLACK_PAWN_DELTAS: [(i8, i8); 2] = [(1, -1), (-1, -1)];
-
-const fn leaper_attacks(sq: u8, deltas: &[(i8, i8)]) -> Bitboard {
-    let file = (sq & 7) as i8;
-    let rank = (sq >> 3) as i8;
-    let mut attacks = 0u64;
-    let mut i = 0;
-    while i < deltas.len() {
-        let f = file + deltas[i].0;
-        let r = rank + deltas[i].1;
-        if f >= 0 && f < 8 && r >= 0 && r < 8 {
-            attacks |= 1u64 << ((r * 8 + f) as u8);
-        }
-        i += 1;
-    }
-    attacks
-}
-
-const fn leaper_table(deltas: &[(i8, i8)]) -> [Bitboard; 64] {
-    let mut table = [0u64; 64];
-    let mut sq = 0;
-    while sq < 64 {
-        table[sq] = leaper_attacks(sq as u8, deltas);
-        sq += 1;
-    }
-    table
-}
-
-const KNIGHT_ATTACKS: [Bitboard; 64] = leaper_table(&KNIGHT_DELTAS);
-const KING_ATTACKS: [Bitboard; 64] = leaper_table(&KING_DELTAS);
-const WHITE_PAWN_ATTACKS: [Bitboard; 64] = leaper_table(&WHITE_PAWN_DELTAS);
-const BLACK_PAWN_ATTACKS: [Bitboard; 64] = leaper_table(&BLACK_PAWN_DELTAS);
 
 /// Castling rights that survive a piece leaving or landing on a square.
 /// Any move off (or capture on) a castling home square invalidates the
@@ -336,57 +297,60 @@ impl Position {
         pos
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn piece_at(&self, sq: u8) -> u8 {
         self.mailbox[sq as usize]
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn side_to_move(&self) -> usize {
         self.side as usize
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn occupancy(&self) -> Bitboard {
         self.colors[0] | self.colors[1]
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn king_sq(&self, color: usize) -> u8 {
         self.kings[color]
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn in_check(&self) -> bool {
         self.king_attacked(self.side as usize)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn king_attacked(&self, color: usize) -> bool {
         let sq = self.kings[color];
         (self.attackers_to(sq, self.occupancy()) & self.colors[color ^ 1]) != 0
     }
 
     /// All pieces (of either color) attacking `sq` given occupancy `occ`.
-    #[inline]
+    #[inline(always)]
     pub fn attackers_to(&self, sq: u8, occ: Bitboard) -> Bitboard {
-        let s = sq as usize;
-        (WHITE_PAWN_ATTACKS[s] & self.pieces[PAWN - 1] & self.colors[BLACK])
-            | (BLACK_PAWN_ATTACKS[s] & self.pieces[PAWN - 1] & self.colors[WHITE])
-            | (KNIGHT_ATTACKS[s] & self.pieces[KNIGHT - 1])
-            | (KING_ATTACKS[s] & self.pieces[KING - 1])
-            | (magics::bishop_attacks(sq, occ) & (self.pieces[BISHOP - 1] | self.pieces[QUEEN - 1]))
-            | (magics::rook_attacks(sq, occ) & (self.pieces[ROOK - 1] | self.pieces[QUEEN - 1]))
+        let s = (sq & 63) as usize;
+        // One deref of the lazily initialized tables for all six lookups.
+        let t = magics::tables();
+        let pawns = self.pieces[PAWN - 1];
+        (t.pawn[WHITE][s] & pawns & self.colors[BLACK])
+            | (t.pawn[BLACK][s] & pawns & self.colors[WHITE])
+            | (t.knight[s] & self.pieces[KNIGHT - 1])
+            | (t.king[s] & self.pieces[KING - 1])
+            | (t.bishop.attacks(sq, occ) & (self.pieces[BISHOP - 1] | self.pieces[QUEEN - 1]))
+            | (t.rook.attacks(sq, occ) & (self.pieces[ROOK - 1] | self.pieces[QUEEN - 1]))
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn is_capture(&self, mv: Move) -> bool {
         let pc = self.mailbox[mv.from() as usize];
         self.mailbox[mv.to() as usize] != 0
             || (piece_type(pc) == PAWN && mv.to() == self.ep)
     }
 
-    #[inline]
+    #[inline(always)]
     fn add_piece(&mut self, sq: usize, pc: u8) {
         debug_assert_eq!(self.mailbox[sq], 0);
         let bit = 1u64 << sq;
@@ -395,7 +359,7 @@ impl Position {
         self.colors[piece_color(pc)] |= bit;
     }
 
-    #[inline]
+    #[inline(always)]
     fn remove_piece(&mut self, sq: usize, pc: u8) {
         debug_assert_eq!(self.mailbox[sq], pc);
         let bit = 1u64 << sq;
@@ -405,6 +369,7 @@ impl Position {
     }
 
     /// Plays `mv` on the board and returns the state needed to undo it.
+    #[inline]
     pub fn make_move(&mut self, mv: Move) -> Undo {
         let from = mv.from() as usize;
         let to = mv.to() as usize;
@@ -420,8 +385,7 @@ impl Position {
             halfmove: self.halfmove,
             key: self.key,
         };
-        // One deref of the lazily built tables per move instead of one per key update.
-        let z = &*ZOBRIST;
+        let z = &ZOBRIST;
         let mut key = self.key;
 
         let from_bb = 1u64 << from;
@@ -456,22 +420,23 @@ impl Position {
             pc
         };
         self.mailbox[to] = new_pc;
-        if new_pc != pc {
-            self.pieces[pt - 1] &= !from_bb;
-            self.pieces[piece_type(new_pc) - 1] |= to_bb;
+        let pc_idx = zobrist_piece_index(pc);
+        let new_idx = if new_pc == pc {
+            pc_idx
         } else {
-            self.pieces[pt - 1] = (self.pieces[pt - 1] ^ from_bb) | to_bb;
-        }
+            zobrist_piece_index(new_pc)
+        };
         let c = piece_color(pc);
-        let cnew = piece_color(new_pc);
-        if c == cnew {
+        if new_pc == pc {
+            self.pieces[pt - 1] = (self.pieces[pt - 1] ^ from_bb) | to_bb;
             self.colors[c] = (self.colors[c] ^ from_bb) | to_bb;
         } else {
+            self.pieces[pt - 1] &= !from_bb;
+            self.pieces[piece_type(new_pc) - 1] |= to_bb;
             self.colors[c] &= !from_bb;
-            self.colors[cnew] |= to_bb;
+            self.colors[piece_color(new_pc)] |= to_bb;
         }
-        key ^= z.pieces[zobrist_piece_index(pc)][from]
-            ^ z.pieces[zobrist_piece_index(new_pc)][to];
+        key ^= z.pieces[pc_idx][from] ^ z.pieces[new_idx][to];
 
         // Castling: the rook jumps over the king.
         if pt == KING && from.abs_diff(to) == 2 {
@@ -490,45 +455,41 @@ impl Position {
         }
 
         // Castling rights: a move from or to a home square can only clear them.
-        let cr = self.castling & CASTLE_MASK[from] & CASTLE_MASK[to];
-        if cr != self.castling {
-            key ^= z.castling[self.castling as usize] ^ z.castling[cr as usize];
-            self.castling = cr;
+        if self.castling != 0 {
+            let cr = self.castling & CASTLE_MASK[from] & CASTLE_MASK[to];
+            if cr != self.castling {
+                key ^= z.castling[self.castling as usize] ^ z.castling[cr as usize];
+                self.castling = cr;
+            }
         }
 
-        // En passant square.
+        // En passant square (`ep[NO_SQUARE]` is 0, so this is always a no-op
+        // when neither side has an en-passant target).
         let new_ep = if pt == PAWN && from.abs_diff(to) == 16 {
             ((from + to) / 2) as u8
         } else {
             NO_SQUARE
         };
-        if new_ep != self.ep {
-            if self.ep != NO_SQUARE {
-                key ^= z.ep[file_of(self.ep) as usize];
-            }
-            if new_ep != NO_SQUARE {
-                key ^= z.ep[file_of(new_ep) as usize];
-            }
-            self.ep = new_ep;
-        }
+        key ^= z.ep[self.ep as usize] ^ z.ep[new_ep as usize];
+        self.ep = new_ep;
 
-        if pt == PAWN || cap != 0 {
-            self.halfmove = 0;
+        self.halfmove = if pt == PAWN || cap != 0 {
+            0
         } else {
-            self.halfmove += 1;
-        }
+            self.halfmove + 1
+        };
         self.fullmove += (us == BLACK) as u16;
         if pt == KING {
             self.kings[us] = to as u8;
         }
 
-        self.side ^= 1;
-        key ^= z.side;
-        self.key = key;
+        self.side = (us ^ 1) as u8;
+        self.key = key ^ z.side;
         undo
     }
 
     /// Undoes `mv` played by `make_move(mv)` that returned `undo`.
+    #[inline]
     pub fn unmake_move(&mut self, mv: Move, undo: Undo) {
         self.side ^= 1;
         let us = self.side as usize;
@@ -566,6 +527,8 @@ impl Position {
         } else {
             self.pieces[pt - 1] = (self.pieces[pt - 1] ^ to_bb) | from_bb;
         }
+        // `orig` keeps the piece's color except in impossible out-of-turn
+        // promotions, which the original code handled with this branch.
         let c = piece_color(pc);
         let corig = piece_color(orig);
         if c == corig {
@@ -609,23 +572,23 @@ impl Position {
     }
 
     /// Plays a "null move" (passes the turn), used by null-move pruning.
+    #[inline]
     pub fn make_null(&mut self) -> NullUndo {
         let undo = NullUndo {
             ep: self.ep,
             key: self.key,
             halfmove: self.halfmove,
         };
-        if self.ep != NO_SQUARE {
-            self.key ^= ZOBRIST.ep[file_of(self.ep) as usize];
-        }
+        // `ep[NO_SQUARE]` is 0, so this also clears a real en-passant key.
+        self.key ^= ZOBRIST.ep[self.ep as usize] ^ ZOBRIST.side;
         self.ep = NO_SQUARE;
         self.side ^= 1;
-        self.key ^= ZOBRIST.side;
         self.halfmove += 1;
         undo
     }
 
     /// Undoes a null move.
+    #[inline]
     pub fn unmake_null(&mut self, undo: NullUndo) {
         self.side ^= 1;
         self.ep = undo.ep;
@@ -715,13 +678,12 @@ mod tests {
     }
 
     #[test]
-    fn const_leaper_tables_match_magics() {
-        for sq in 0..64u8 {
-            assert_eq!(KNIGHT_ATTACKS[sq as usize], magics::knight_attacks(sq));
-            assert_eq!(KING_ATTACKS[sq as usize], magics::king_attacks(sq));
-            assert_eq!(WHITE_PAWN_ATTACKS[sq as usize], magics::pawn_attacks(WHITE, sq));
-            assert_eq!(BLACK_PAWN_ATTACKS[sq as usize], magics::pawn_attacks(BLACK, sq));
-        }
+    fn layout_sizes() {
+        // Guards the hot structs against accidental growth.
+        assert_eq!(std::mem::size_of::<Position>(), 152);
+        assert_eq!(std::mem::size_of::<Undo>(), 16);
+        assert_eq!(std::mem::size_of::<NullUndo>(), 16);
+        assert_eq!(std::mem::size_of::<Move>(), 2);
     }
 
     #[test]

@@ -19,6 +19,9 @@ from pawnstorm_trainer.model import (
 from pawnstorm_trainer.spec import FEATURES, FT_OUT, POLICY_HIDDEN, POLICY_OUT, VALUE_HIDDEN
 from pawnstorm_trainer.train import (
     TrainConfig,
+    _buffer_batches,
+    clip_gradients,
+    configure_cpu_threads,
     load_checkpoint,
     save_checkpoint,
     train,
@@ -152,6 +155,28 @@ class TestPawnstormNet(unittest.TestCase):
         c0, c1 = split_counts(torch.tensor([3, 4]))
         self.assertEqual((int(c0), int(c1)), (3, 4))
 
+    def test_ft_activations_match_dense_reference(self):
+        features, counts = make_batch(batch=6, c0=5, c1=7, seed=3)
+        counts[0] = torch.tensor([0, 0])
+        counts[1] = torch.tensor([32, 1])
+        actual = self.model.ft_activations(features, counts)
+
+        weight = self.model.ft.weight.detach()
+        bias = self.model.ft_bias.detach()
+        expected = []
+        for row in range(features.shape[0]):
+            stm = torch.zeros(FT_OUT)
+            opp = torch.zeros(FT_OUT)
+            for col in range(32):
+                if col < int(counts[row, 0]):
+                    stm += weight[features[row, col]]
+                if col < int(counts[row, 1]):
+                    opp += weight[features[row, 32 + col]]
+            expected.append(
+                torch.cat([(stm + bias).clamp(0, 1), (opp + bias).clamp(0, 1)])
+            )
+        torch.testing.assert_close(actual, torch.stack(expected))
+
 
 # ---------------------------------------------------------------------------
 # Training loop (uses a tiny stand-in model so checkpoints stay small)
@@ -274,6 +299,66 @@ class TestTrainLoop(unittest.TestCase):
                 fresh_optimizer.param_groups[0]["lr"],
                 optimizer.param_groups[0]["lr"],
             )
+
+    def test_last_metrics_are_filled_without_logging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = TrainConfig(steps=2, batch_size=2, save_every=0, log_every=0, out_dir=tmp)
+            last = train(StubNet(), (stub_batch(seed=i) for i in range(3)), cfg)
+            self.assertEqual(last["step"], 2)
+            for key in ("loss", "value_loss", "policy_loss", "lr"):
+                self.assertIn(key, last)
+
+    def test_clip_gradients_matches_torch(self):
+        torch.manual_seed(0)
+        params = [
+            nn.Parameter(torch.randn(8, 4)),
+            nn.Parameter(torch.randn(5000)),  # big enough for the dot-product path
+        ]
+        for param in params:
+            param.grad = torch.randn_like(param) * 10.0
+        reference = [param.grad.clone() for param in params]
+        expected_norm = torch.nn.utils.clip_grad_norm_(params, 0.5)
+        expected = [param.grad.clone() for param in params]
+        for param, original in zip(params, reference):
+            param.grad = original.clone()
+        total = clip_gradients(params, 0.5)
+        self.assertAlmostEqual(float(total), float(expected_norm), places=3)
+        for param, want in zip(params, expected):
+            torch.testing.assert_close(param.grad, want, rtol=1e-4, atol=1e-6)
+
+    def test_clip_gradients_keeps_small_gradients(self):
+        params = [nn.Parameter(torch.zeros(4))]
+        params[0].grad = torch.tensor([0.1, 0.2, 0.3, 0.4])
+        before = params[0].grad.clone()
+        clip_gradients(params, 5.0)
+        self.assertTrue(torch.equal(params[0].grad, before))
+        self.assertIsNone(clip_gradients([nn.Parameter(torch.zeros(1))], 5.0))
+
+    def test_configure_cpu_threads(self):
+        original = torch.get_num_threads()
+        try:
+            self.assertEqual(configure_cpu_threads(2), 2)
+            self.assertEqual(torch.get_num_threads(), 2)
+            self.assertGreaterEqual(configure_cpu_threads(0), 1)
+        finally:
+            torch.set_num_threads(original)
+
+    def test_buffer_batches_prefers_prefetch(self):
+        class FakeBuffer:
+            def __init__(self):
+                self.calls = []
+
+            def prefetch(self, batch_size, rng=None, depth=1):
+                self.calls.append(batch_size)
+                return iter([stub_batch()])
+
+            def sample_batch(self, *args, **kwargs):  # pragma: no cover - must not run
+                raise AssertionError("sample_batch should not be used when prefetch exists")
+
+        buffer = FakeBuffer()
+        batches = _buffer_batches(buffer, TrainConfig(batch_size=2))
+        self.assertEqual(tuple(next(batches)["features"].shape), (2, 64))
+        self.assertEqual(buffer.calls, [2])
 
 
 if __name__ == "__main__":

@@ -48,14 +48,14 @@ def tiny_weights(
     weights = NetworkWeights(
         ft_weights=rng.integers(-100, 101, (features, ft_out)).astype(np.int16),
         ft_bias=rng.integers(-100, 101, ft_out).astype(np.int16),
-        value_w1=rng.integers(-20, 21, (2 * ft_out, value_hidden)).astype(np.int16),
+        value_w1=rng.integers(-20, 21, (2 * ft_out, value_hidden)).astype(np.int8),
         value_b1=rng.integers(-100, 101, value_hidden).astype(np.int32),
-        value_w2=rng.integers(-20, 21, value_hidden).astype(np.int16),
+        value_w2=rng.integers(-20, 21, value_hidden).astype(np.int8),
         value_b2=np.int32(7),
-        policy_w1=rng.integers(-20, 21, (2 * ft_out, policy_hidden)).astype(np.int16),
+        policy_w1=rng.integers(-20, 21, (2 * ft_out, policy_hidden)).astype(np.int8),
         policy_b1=rng.integers(-100, 101, policy_hidden).astype(np.int32),
         policy_w2=rng.integers(-20, 21, (policy_hidden, policy_out)).astype(
-            np.int16
+            np.int8
         ),
         policy_b2=rng.integers(-100, 101, policy_out).astype(np.int32),
         shift1=1,
@@ -71,17 +71,17 @@ def tiny_weights(
 
 
 def spec_weights(dtype=np.int16) -> NetworkWeights:
-    """Zero weights with the full spec dimensions (23.7 MB .psw file)."""
+    """Zero weights with the full spec dimensions (23.4 MB .psw file)."""
     return NetworkWeights(
         ft_weights=np.zeros((FEATURES, FT_OUT), dtype),
         ft_bias=np.zeros(FT_OUT, dtype),
-        value_w1=np.zeros((2 * FT_OUT, VALUE_HIDDEN), dtype),
+        value_w1=np.zeros((2 * FT_OUT, VALUE_HIDDEN), np.int8),
         value_b1=np.zeros(VALUE_HIDDEN, np.int32),
-        value_w2=np.zeros(VALUE_HIDDEN, dtype),
+        value_w2=np.zeros(VALUE_HIDDEN, np.int8),
         value_b2=0,
-        policy_w1=np.zeros((2 * FT_OUT, POLICY_HIDDEN), dtype),
+        policy_w1=np.zeros((2 * FT_OUT, POLICY_HIDDEN), np.int8),
         policy_b1=np.zeros(POLICY_HIDDEN, np.int32),
-        policy_w2=np.zeros((POLICY_HIDDEN, POLICY_OUT), dtype),
+        policy_w2=np.zeros((POLICY_HIDDEN, POLICY_OUT), np.int8),
         policy_b2=np.zeros(POLICY_OUT, np.int32),
     )
 
@@ -97,7 +97,7 @@ class TestPswFormat(unittest.TestCase):
             self.assertEqual(len(raw), weights.file_size)
             header = struct.unpack(HEADER, raw[:PSW_HEADER_SIZE])
             self.assertEqual(header[0], b"PSW1")
-            self.assertEqual(header[1], 1)  # version
+            self.assertEqual(header[1], 2)  # version (dense weights are i8)
             self.assertEqual(header[2], 8)  # features
             self.assertEqual(header[3], 4)  # ft_out
             self.assertEqual(header[4], 3)  # value_hidden
@@ -113,13 +113,13 @@ class TestPswFormat(unittest.TestCase):
                 for _, array, dtype in [
                     ("ft_weights", weights.ft_weights, "<i2"),
                     ("ft_bias", weights.ft_bias, "<i2"),
-                    ("value_w1", weights.value_w1, "<i2"),
+                    ("value_w1", weights.value_w1, "<i1"),
                     ("value_b1", weights.value_b1, "<i4"),
-                    ("value_w2", weights.value_w2, "<i2"),
+                    ("value_w2", weights.value_w2, "<i1"),
                     ("value_b2", np.asarray([weights.value_b2]), "<i4"),
-                    ("policy_w1", weights.policy_w1, "<i2"),
+                    ("policy_w1", weights.policy_w1, "<i1"),
                     ("policy_b1", weights.policy_b1, "<i4"),
-                    ("policy_w2", weights.policy_w2, "<i2"),
+                    ("policy_w2", weights.policy_w2, "<i1"),
                     ("policy_b2", weights.policy_b2, "<i4"),
                 ]
             )
@@ -130,16 +130,16 @@ class TestPswFormat(unittest.TestCase):
             PSW_HEADER_SIZE
             + FEATURES * FT_OUT * 2
             + FT_OUT * 2
-            + 2 * FT_OUT * VALUE_HIDDEN * 2
+            + 2 * FT_OUT * VALUE_HIDDEN
             + VALUE_HIDDEN * 4
-            + VALUE_HIDDEN * 2
+            + VALUE_HIDDEN
             + 4
-            + 2 * FT_OUT * POLICY_HIDDEN * 2
+            + 2 * FT_OUT * POLICY_HIDDEN
             + POLICY_HIDDEN * 4
-            + POLICY_HIDDEN * POLICY_OUT * 2
+            + POLICY_HIDDEN * POLICY_OUT
             + POLICY_OUT * 4
         )
-        self.assertEqual(expected, 23_708_676)
+        self.assertEqual(expected, 23_397_348)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "full.psw"
             write_psw(spec_weights(), path)
@@ -197,10 +197,10 @@ class TestQuantize(unittest.TestCase):
         weights = quantize(model)
         self.assertEqual(weights.ft_weights.shape, (FEATURES, FT_OUT))
         self.assertEqual(weights.ft_weights.dtype, np.int16)
-        self.assertLessEqual(int(np.abs(weights.value_w1.astype(np.int32)).max()), 511)
-        self.assertLessEqual(int(np.abs(weights.value_w2.astype(np.int32)).max()), 511)
-        self.assertLessEqual(int(np.abs(weights.policy_w1.astype(np.int32)).max()), 511)
-        self.assertLessEqual(int(np.abs(weights.policy_w2.astype(np.int32)).max()), 511)
+        for name in ("value_w1", "value_w2", "policy_w1", "policy_w2"):
+            dense = getattr(weights, name)
+            self.assertEqual(dense.dtype, np.int8, name)
+            self.assertLessEqual(int(np.abs(dense.astype(np.int32)).max()), 127, name)
         self.assertEqual(weights.value_w1.shape, (2 * FT_OUT, VALUE_HIDDEN))
         self.assertEqual(weights.policy_w2.shape, (POLICY_HIDDEN, POLICY_OUT))
 
@@ -211,13 +211,13 @@ class TestIntegerEmulation(unittest.TestCase):
         weights = NetworkWeights(
             ft_weights=np.array([[3, -1], [-5, 4]], dtype=np.int16),
             ft_bias=np.array([1, -2], dtype=np.int16),
-            value_w1=np.array([[10], [-3], [0], [0]], dtype=np.int16),
+            value_w1=np.array([[10], [-3], [0], [0]], dtype=np.int8),
             value_b1=np.array([7], dtype=np.int32),
-            value_w2=np.array([5], dtype=np.int16),
+            value_w2=np.array([5], dtype=np.int8),
             value_b2=-12,
-            policy_w1=np.array([[4], [6], [0], [0]], dtype=np.int16),
+            policy_w1=np.array([[4], [6], [0], [0]], dtype=np.int8),
             policy_b1=np.array([-2], dtype=np.int32),
-            policy_w2=np.array([[3]], dtype=np.int16),
+            policy_w2=np.array([[3]], dtype=np.int8),
             policy_b2=np.array([5], dtype=np.int32),
             shift1=1,
             shift2=1,
@@ -244,6 +244,22 @@ class TestIntegerEmulation(unittest.TestCase):
             emulate_int_policy(weights, features, counts), np.array([5], dtype=np.int32)
         )
 
+    def test_activations_clamp_at_127(self):
+        """The u8 x i8 kernel needs activations <= 127 so maddubs cannot saturate."""
+        weights = tiny_weights(
+            ft_out=1,
+            value_hidden=1,
+            policy_hidden=1,
+            policy_out=1,
+            ft_weights=np.array([[200]], dtype=np.int16),
+            ft_bias=np.array([0], dtype=np.int16),
+        )
+        features = np.zeros(64, dtype=np.int64)
+        activations = emulate_activations(weights, features, np.array([1, 0]))
+        np.testing.assert_array_equal(
+            activations, np.array([127, 0], dtype=np.int32)
+        )
+
     def test_accumulator_wraps_as_i16(self):
         weights = tiny_weights(
             ft_out=1,
@@ -254,11 +270,11 @@ class TestIntegerEmulation(unittest.TestCase):
             ft_bias=np.array([32767], dtype=np.int16),
         )
         # stm: 32767 + 2 wraps to -32767, which clamps to 0.
-        # opp: no features, so the raw bias 32767 clamps to 255.
+        # opp: no features, so the raw bias 32767 clamps to 127.
         features = np.zeros(64, dtype=np.int64)
         activations = emulate_activations(weights, features, np.array([1, 0]))
         np.testing.assert_array_equal(
-            activations, np.array([0, 255], dtype=np.int32)
+            activations, np.array([0, 127], dtype=np.int32)
         )
 
     def test_padding_is_ignored(self):

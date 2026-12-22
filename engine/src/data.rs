@@ -182,13 +182,10 @@ impl<W: Write> RecordWriter<W> {
     /// self-play instead of one per position).
     pub fn write_all(&mut self, recs: &[Record]) -> io::Result<()> {
         self.buf.clear();
-        self.buf.reserve(recs.len() * RECORD_SIZE);
-        for rec in recs {
-            let start = self.buf.len();
-            self.buf.resize(start + RECORD_SIZE, 0);
-            let slot: &mut [u8; RECORD_SIZE] = (&mut self.buf[start..])
-                .try_into()
-                .expect("resized to RECORD_SIZE");
+        self.buf.resize(recs.len() * RECORD_SIZE, 0);
+        for (slot, rec) in self.buf.chunks_exact_mut(RECORD_SIZE).zip(recs) {
+            let slot: &mut [u8; RECORD_SIZE] =
+                slot.try_into().expect("chunk is exactly RECORD_SIZE");
             rec.encode_into(slot);
         }
         self.inner.write_all(&self.buf)

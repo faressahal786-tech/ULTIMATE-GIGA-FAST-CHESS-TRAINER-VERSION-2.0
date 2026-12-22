@@ -3,16 +3,24 @@
 benchmarks/history.jsonl.
 
 Usage:
-    python benchmarks/run_bench.py [--debug] [--repeat N] [--weights FILE.psw]
-                                   [--selfplay-games N] [--depth D] [--compare]
+    python benchmarks/run_bench.py [--debug] [--repeat N] [--quick]
+                                   [--weights FILE.psw] [--selfplay-games N]
+                                   [--depth D] [--compare] [--json-out FILE]
+                                   [--no-history]
 
 Every measurement is repeated (default 3 times) in fresh engine processes.
 The best run is stored under the historical key name and the min/max spread
 under ``spread``, so one noisy run cannot hide or fake a regression. Records
 also carry the git commit, hardware info and the repeat count.
 
-Old history lines lack the newer fields; ``--compare`` handles that by
-printing ``-`` for missing values.
+``--quick`` runs each measurement once (unless ``--repeat`` is given) for a
+fast smoke check rather than a trustworthy number. ``--json-out FILE`` writes
+the record to FILE as well (``-`` keeps it on stdout only); ``--no-history``
+skips appending to history.jsonl, which is what you want for throwaway runs.
+
+Old history lines lack the newer fields; ``--compare`` (alias
+``--compare-last``) handles that by printing ``-`` for missing values and
+deriving nps from the stored knps where possible.
 
 Only real measurements are recorded - no estimated or fabricated numbers.
 """
@@ -222,12 +230,33 @@ def history_entries() -> list[dict]:
 COMPARE_METRICS = [
     ("perft_nodes", "int"),
     ("perft_knps", "float"),
+    ("perft_nps", "int"),
     ("search_nodes", "int"),
     ("search_knps", "float"),
+    ("search_nps", "int"),
     ("nnue_search_knps", "float"),
+    ("nnue_search_nps", "int"),
     ("selfplay_games_per_sec", "float"),
     ("selfplay_positions_per_sec", "int"),
 ]
+
+# Metrics that older records may not have stored directly; derive them from
+# the stored value so old history lines still line up in the comparison table.
+DERIVED_METRICS = {
+    "perft_nps": ("perft_knps", 1000.0),
+    "search_nps": ("search_knps", 1000.0),
+    "nnue_search_nps": ("nnue_search_knps", 1000.0),
+}
+
+
+def metric_value(entry: dict, key: str):
+    value = entry.get(key)
+    if value is not None:
+        return value
+    source = DERIVED_METRICS.get(key)
+    if source is not None and entry.get(source[0]) is not None:
+        return entry[source[0]] * source[1]
+    return None
 
 
 def fmt_value(value, kind: str) -> str:
@@ -254,8 +283,8 @@ def print_compare(previous: dict, current: dict) -> None:
     print(header)
     print("-" * len(header))
     for key, kind in COMPARE_METRICS:
-        old = previous.get(key)
-        new = current.get(key)
+        old = metric_value(previous, key)
+        new = metric_value(current, key)
         if old is None and new is None:
             continue
         if old is not None and new is not None and old != 0:
@@ -270,17 +299,25 @@ def print_compare(previous: dict, current: dict) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--debug", action="store_true", help="use debug build")
-    ap.add_argument("--repeat", type=int, default=3,
-                    help="runs per measurement; best value and min/max spread are recorded (default 3)")
+    ap.add_argument("--repeat", type=int, default=None,
+                    help="runs per measurement; best value and min/max spread are recorded "
+                         "(default 3, or 1 with --quick)")
+    ap.add_argument("--quick", action="store_true",
+                    help="smoke-check mode: one run per measurement unless --repeat is given")
     ap.add_argument("--selfplay-games", type=int, default=0,
                     help="also measure self-play throughput with N games per repeat")
     ap.add_argument("--depth", type=int, default=7, help="self-play depth")
     ap.add_argument("--weights", default=None,
                     help="NNUE .psw file: also measure UCI search nps with NNUE eval")
-    ap.add_argument("--compare", action="store_true",
-                    help="after appending, print a delta table against the previous history entry")
+    ap.add_argument("--compare", "--compare-last", action="store_true", dest="compare",
+                    help="after measuring, print a delta table against the previous history entry")
+    ap.add_argument("--json-out", default=None, metavar="FILE",
+                    help="also write the record as JSON to FILE ('-' keeps it on stdout)")
+    ap.add_argument("--no-history", action="store_true",
+                    help="do not append the record to benchmarks/history.jsonl")
     args = ap.parse_args()
-    if args.repeat < 1:
+    repeat = args.repeat if args.repeat is not None else (1 if args.quick else 3)
+    if repeat < 1:
         ap.error("--repeat must be >= 1")
 
     exe = engine_exe(release=not args.debug)
@@ -302,13 +339,15 @@ def main() -> int:
         "ts": time.time(),
         "iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "profile": "release" if not args.debug else "debug",
-        "repeat": args.repeat,
+        "repeat": repeat,
         **git_info(),
         "hardware": hardware(),
         "spread": {},
     }
+    if args.quick:
+        record["quick"] = True
 
-    perft_runs = run_repeated("perft", lambda: perft_once(exe), args.repeat)
+    perft_runs = run_repeated("perft", lambda: perft_once(exe), repeat)
     record["perft_nodes"] = perft_runs[0]["perft_nodes"]
     record["perft_knps"] = best_of(perft_runs, "perft_knps")
     record["perft_elapsed_s"] = best_of(perft_runs, "perft_elapsed_s", mode="min")
@@ -316,7 +355,7 @@ def main() -> int:
     record["spread"]["perft_knps"] = spread_of(perft_runs, "perft_knps")
     check_stable(perft_runs, "perft_nodes")
 
-    search_runs = run_repeated("search", lambda: search_once(exe), args.repeat)
+    search_runs = run_repeated("search", lambda: search_once(exe), repeat)
     record["search_nodes"] = search_runs[0]["search_nodes"]
     record["search_knps"] = best_of(search_runs, "search_knps")
     record["search_elapsed_s"] = best_of(search_runs, "search_elapsed_s", mode="min")
@@ -325,7 +364,7 @@ def main() -> int:
     check_stable(search_runs, "search_nodes")
 
     if weights is not None:
-        nnue_runs = run_repeated("nnue", lambda: nnue_once(exe, weights), args.repeat)
+        nnue_runs = run_repeated("nnue", lambda: nnue_once(exe, weights), repeat)
         record["nnue_search_knps"] = best_of(nnue_runs, "nnue_search_knps")
         record["spread"]["nnue_search_knps"] = spread_of(nnue_runs, "nnue_search_knps")
         record["nnue_weights"] = weights.name
@@ -334,7 +373,7 @@ def main() -> int:
         selfplay_runs = run_repeated(
             "selfplay",
             lambda: selfplay_once(exe, args.selfplay_games, args.depth),
-            args.repeat,
+            repeat,
         )
         best_run = max(selfplay_runs, key=lambda r: r["selfplay_games_per_sec"])
         record["selfplay_games_per_sec"] = best_run["selfplay_games_per_sec"]
@@ -343,11 +382,22 @@ def main() -> int:
         record["spread"]["selfplay_games_per_sec"] = spread_of(selfplay_runs, "selfplay_games_per_sec")
         record["spread"]["selfplay_positions_per_sec"] = spread_of(selfplay_runs, "selfplay_positions_per_sec")
 
-    HISTORY.parent.mkdir(parents=True, exist_ok=True)
-    with HISTORY.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record) + "\n")
-    print(json.dumps(record, indent=2))
-    print(f"appended to {HISTORY}")
+    record_text = json.dumps(record, indent=2)
+    if args.json_out is None or args.json_out == "-":
+        print(record_text)
+    else:
+        out_path = Path(args.json_out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(record_text + "\n", encoding="utf-8")
+        print(f"wrote {out_path}")
+
+    if args.no_history:
+        print("--no-history: record not appended to history")
+    else:
+        HISTORY.parent.mkdir(parents=True, exist_ok=True)
+        with HISTORY.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+        print(f"appended to {HISTORY}")
 
     if args.compare:
         if previous is None:

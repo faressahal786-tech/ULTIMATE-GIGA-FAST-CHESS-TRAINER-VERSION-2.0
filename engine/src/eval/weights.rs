@@ -6,7 +6,8 @@ use std::fs;
 use std::io;
 
 pub const MAGIC: [u8; 4] = *b"PSW1";
-pub const VERSION: u32 = 1;
+/// Version 2 stores the dense weights as `i8` (version 1 used `i16`).
+pub const VERSION: u32 = 2;
 
 /// HalfKA2 feature count: 64 king squares * 11 slots * 64 piece squares.
 pub const FEATURES: usize = 64 * 11 * 64;
@@ -18,9 +19,15 @@ pub const POLICY_OUT: usize = 64 * 64;
 /// Size of the fixed `.psw` header in bytes.
 pub const HEADER_SIZE: usize = 64;
 
-/// Largest absolute dense weight for which the integer forward pass cannot
-/// overflow its i32 accumulators (`512 * 255 * 511 < 2^31`).
-pub const MAX_DENSE_WEIGHT: u32 = 511;
+/// Largest absolute dense weight. The dense weights are `i8`, and with the
+/// activations clamped to `0..=127` (`ACT_MAX`) each `maddubs` pair sum is at
+/// most `2 * 127 * 127 = 32258`, inside i16, so the u8 x i8 kernel is exact.
+/// The i32 accumulation bound is `512 * 127 * 127 = 8_257_536`, far inside i32.
+pub const MAX_DENSE_WEIGHT: u32 = 127;
+
+/// Maximum dense-layer activation. `_mm256_maddubs_epi16` saturates its i16
+/// result, so activations are clamped to 127 to keep `2 * 127 * 127 < 2^15`.
+pub const ACT_MAX: i16 = 127;
 
 /// All network parameters, dequantized views included.
 pub struct NetworkWeights {
@@ -33,15 +40,15 @@ pub struct NetworkWeights {
     pub ft_weights: Vec<i16>,
     pub ft_bias: Vec<i16>,
 
-    pub value_w1: Vec<i16>,
+    pub value_w1: Vec<i8>,
     pub value_b1: Vec<i32>,
-    pub value_w2: Vec<i16>,
+    pub value_w2: Vec<i8>,
     pub value_b2: i32,
     pub value_scale: f32,
 
-    pub policy_w1: Vec<i16>,
+    pub policy_w1: Vec<i8>,
     pub policy_b1: Vec<i32>,
-    pub policy_w2: Vec<i16>,
+    pub policy_w2: Vec<i8>,
     pub policy_b2: Vec<i32>,
     pub policy_scale: f32,
 
@@ -68,7 +75,7 @@ fn check_dim(name: &str, got: usize, expected: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn check_dense_range(name: &str, weights: &[i16]) -> io::Result<()> {
+fn check_dense_range(name: &str, weights: &[i8]) -> io::Result<()> {
     for (i, &w) in weights.iter().enumerate() {
         if w.unsigned_abs() as u32 > MAX_DENSE_WEIGHT {
             return Err(invalid(format!(
@@ -91,15 +98,15 @@ fn expected_file_size(
         // ft_weights, ft_bias
         + features * ft_out * 2
         + ft_out * 2
-        // value_w1, value_b1, value_w2, value_b2
-        + 2 * ft_out * value_hidden * 2
+        // value_w1, value_b1, value_w2, value_b2 (dense weights are i8)
+        + 2 * ft_out * value_hidden
         + value_hidden * 4
-        + value_hidden * 2
+        + value_hidden
         + 4
         // policy_w1, policy_b1, policy_w2, policy_b2
-        + 2 * ft_out * policy_hidden * 2
+        + 2 * ft_out * policy_hidden
         + policy_hidden * 4
-        + policy_hidden * policy_out * 2
+        + policy_hidden * policy_out
         + policy_out * 4
 }
 
@@ -168,13 +175,13 @@ impl NetworkWeights {
 
         let ft_weights = cur.i16s(features * ft_out)?;
         let ft_bias = cur.i16s(ft_out)?;
-        let value_w1 = cur.i16s(2 * ft_out * value_hidden)?;
+        let value_w1 = cur.i8s(2 * ft_out * value_hidden)?;
         let value_b1 = cur.i32s(value_hidden)?;
-        let value_w2 = cur.i16s(value_hidden)?;
+        let value_w2 = cur.i8s(value_hidden)?;
         let value_b2 = cur.i32()?;
-        let policy_w1 = cur.i16s(2 * ft_out * policy_hidden)?;
+        let policy_w1 = cur.i8s(2 * ft_out * policy_hidden)?;
         let policy_b1 = cur.i32s(policy_hidden)?;
-        let policy_w2 = cur.i16s(policy_hidden * policy_out)?;
+        let policy_w2 = cur.i8s(policy_hidden * policy_out)?;
         let policy_b2 = cur.i32s(policy_out)?;
         debug_assert_eq!(cur.pos, data.len(), "payload size was validated above");
 
@@ -265,6 +272,11 @@ impl<'a> Cursor<'a> {
             .collect())
     }
 
+    fn i8s(&mut self, n: usize) -> io::Result<Vec<i8>> {
+        let bytes = self.take(n)?;
+        Ok(bytes.iter().map(|&b| b as i8).collect())
+    }
+
     fn i32s(&mut self, n: usize) -> io::Result<Vec<i32>> {
         let bytes = self.take(n.checked_mul(4).ok_or_else(|| invalid("section size overflow"))?)?;
         Ok(bytes
@@ -300,30 +312,30 @@ pub(crate) mod test_support {
         synth(i, 0x2222_2222, 101, -50) as i16
     }
 
-    pub fn value_w1(i: usize) -> i16 {
-        synth(i, 0x3333_3333, 401, -200) as i16
+    pub fn value_w1(i: usize) -> i8 {
+        synth(i, 0x3333_3333, 255, -127) as i8
     }
 
     pub fn value_b1(i: usize) -> i32 {
         synth(i, 0x4444_4444, 2001, -1000) as i32
     }
 
-    pub fn value_w2(i: usize) -> i16 {
-        synth(i, 0x5555_5555, 401, -200) as i16
+    pub fn value_w2(i: usize) -> i8 {
+        synth(i, 0x5555_5555, 255, -127) as i8
     }
 
     pub const VALUE_B2: i32 = 1234;
 
-    pub fn policy_w1(i: usize) -> i16 {
-        synth(i, 0x6666_6666, 401, -200) as i16
+    pub fn policy_w1(i: usize) -> i8 {
+        synth(i, 0x6666_6666, 255, -127) as i8
     }
 
     pub fn policy_b1(i: usize) -> i32 {
         synth(i, 0x7777_7777, 2001, -1000) as i32
     }
 
-    pub fn policy_w2(i: usize) -> i16 {
-        synth(i, 0x8888_8888, 401, -200) as i16
+    pub fn policy_w2(i: usize) -> i8 {
+        synth(i, 0x8888_8888, 255, -127) as i8
     }
 
     pub fn policy_b2(i: usize) -> i32 {
@@ -340,6 +352,12 @@ pub(crate) mod test_support {
     fn push_i16s(buf: &mut Vec<u8>, n: usize, value: fn(usize) -> i16) {
         for i in 0..n {
             buf.extend_from_slice(&value(i).to_le_bytes());
+        }
+    }
+
+    fn push_i8s(buf: &mut Vec<u8>, n: usize, value: fn(usize) -> i8) {
+        for i in 0..n {
+            buf.push(value(i) as u8);
         }
     }
 
@@ -379,13 +397,13 @@ pub(crate) mod test_support {
 
         push_i16s(&mut b, FEATURES * FT_OUT, ft_weight);
         push_i16s(&mut b, FT_OUT, ft_bias);
-        push_i16s(&mut b, 2 * FT_OUT * VALUE_HIDDEN, value_w1);
+        push_i8s(&mut b, 2 * FT_OUT * VALUE_HIDDEN, value_w1);
         push_i32s(&mut b, VALUE_HIDDEN, value_b1);
-        push_i16s(&mut b, VALUE_HIDDEN, value_w2);
+        push_i8s(&mut b, VALUE_HIDDEN, value_w2);
         b.extend_from_slice(&VALUE_B2.to_le_bytes());
-        push_i16s(&mut b, 2 * FT_OUT * POLICY_HIDDEN, policy_w1);
+        push_i8s(&mut b, 2 * FT_OUT * POLICY_HIDDEN, policy_w1);
         push_i32s(&mut b, POLICY_HIDDEN, policy_b1);
-        push_i16s(&mut b, POLICY_HIDDEN * POLICY_OUT, policy_w2);
+        push_i8s(&mut b, POLICY_HIDDEN * POLICY_OUT, policy_w2);
         push_i32s(&mut b, POLICY_OUT, policy_b2);
         b
     }
@@ -481,7 +499,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_version() {
-        let bytes = corrupted(4, 2);
+        let bytes = corrupted(4, 1);
         let err = expect_err(NetworkWeights::from_bytes(&bytes));
         assert!(err.to_string().contains("version"), "unexpected error: {err}");
     }
@@ -523,7 +541,7 @@ mod tests {
         // First value_w1 element: header + ft weights + ft bias.
         let offset = HEADER_SIZE + FEATURES * FT_OUT * 2 + FT_OUT * 2;
         let mut bytes = synth::psw_bytes().to_vec();
-        bytes[offset..offset + 2].copy_from_slice(&600i16.to_le_bytes());
+        bytes[offset] = 128; // -128 as i8, outside the documented -127..127
         let err = expect_err(NetworkWeights::from_bytes(&bytes));
         assert!(err.to_string().contains("value_w1"), "unexpected error: {err}");
     }
