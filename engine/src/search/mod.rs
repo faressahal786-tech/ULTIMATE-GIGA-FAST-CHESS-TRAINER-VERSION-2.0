@@ -146,7 +146,7 @@ impl Searcher {
         let mut prev_score = 0;
 
         for depth in 1..=max_depth {
-            let mut delta = 25;
+            let mut delta = 16;
             let mut alpha = -MATE_SCORE;
             let mut beta = MATE_SCORE;
             if depth >= 4 {
@@ -161,29 +161,31 @@ impl Searcher {
                 if ctx.aborted {
                     break;
                 }
-                if score <= alpha {
-                    beta = (alpha + beta) / 2;
-                    let new_alpha = alpha.saturating_sub(delta).max(-MATE_SCORE);
-                    delta = delta.saturating_mul(2);
-                    if new_alpha == alpha {
-                        // Window cannot widen further; the score is a bound
-                        // at the full window, accept it as the result.
+                let full_window = alpha <= -MATE_SCORE && beta >= MATE_SCORE;
+                if score <= alpha && !full_window {
+                    let new_beta = (alpha + beta) / 2;
+                    let new_alpha = (score - delta).max(-MATE_SCORE);
+                    if new_alpha == alpha && new_beta == beta {
+                        // The window cannot shrink any further: accept the
+                        // bound as the result instead of looping forever.
                         iter_score = score;
                         completed = true;
                         break;
                     }
+                    beta = new_beta;
                     alpha = new_alpha;
+                    delta += delta / 3;
                     continue;
                 }
-                if score >= beta {
-                    let new_beta = beta.saturating_add(delta).min(MATE_SCORE);
-                    delta = delta.saturating_mul(2);
+                if score >= beta && !full_window {
+                    let new_beta = (score + delta).min(MATE_SCORE);
                     if new_beta == beta {
                         iter_score = score;
                         completed = true;
                         break;
                     }
                     beta = new_beta;
+                    delta += delta / 3;
                     continue;
                 }
                 iter_score = score;
@@ -435,6 +437,13 @@ fn negamax(
         ctx.ext_used[ply] = ext_base;
     }
 
+    // Internal iterative reduction: without a TT hint the move ordering here
+    // is a guess, so search this node one ply shallower; a re-search happens
+    // naturally if the shallower result raises alpha.
+    if depth >= 3 && tt_move.is_none() && !in_check {
+        depth -= 1;
+    }
+
     if depth <= 0 {
         return quiescence(ctx, pos, alpha, beta, ply, in_check);
     }
@@ -598,13 +607,13 @@ fn negamax(
             score = -negamax(ctx, pos, new_depth, -beta, -alpha, ply + 1);
         } else {
             let mut r = 0;
-            if depth >= 3 && moves_searched >= 3 {
+            if depth >= 3 && moves_searched >= 2 {
                 // Log-log reduction; captures are reduced too (late captures
                 // are usually refuted by the quieter search and re-searched
                 // when they fail high).
                 let l = ctx.ln_move[moves_searched.min(255) as usize];
                 let d = ctx.ln_depth[(depth as usize).min(MAX_PLY - 1)];
-                let mut red = (0.80 + 0.35 * l * d) as i32;
+                let mut red = (0.80 + 0.45 * l * d) as i32;
                 if is_quiet && best_ord >= ordering::SCORE_KILLER {
                     red -= 1;
                 }

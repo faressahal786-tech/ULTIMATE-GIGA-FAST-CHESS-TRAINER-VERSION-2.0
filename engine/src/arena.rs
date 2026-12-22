@@ -13,7 +13,7 @@ use crate::board::{generate_legal, MoveList, Position, BISHOP, KNIGHT, PAWN, QUE
 use crate::eval::{ClassicalEval, Evaluator, NnueEvaluator};
 use crate::rng::Rng;
 use crate::search::{Limits, Searcher};
-use crate::selfplay::load_openings;
+use crate::selfplay::{load_openings, threefold_repetition};
 
 #[derive(Clone, Debug)]
 pub struct ArenaConfig {
@@ -28,6 +28,8 @@ pub struct ArenaConfig {
     pub max_ply: u32,
     pub hash_mb: usize,
     pub workers: u32,
+    /// Clear each worker's transposition table every N games (0 = never).
+    pub tt_clear_every: u32,
 }
 
 impl Default for ArenaConfig {
@@ -43,6 +45,7 @@ impl Default for ArenaConfig {
             max_ply: 400,
             hash_mb: 32,
             workers: 1,
+            tt_clear_every: 0,
         }
     }
 }
@@ -142,11 +145,28 @@ pub fn run(cfg: &ArenaConfig) -> io::Result<MatchStats> {
                 let mut eval_a = make_eval(&cfg.a)?;
                 let mut eval_b = make_eval(&cfg.b)?;
                 let mut stats = MatchStats::default();
+                let mut keys: Vec<u64> = Vec::with_capacity(cfg.max_ply as usize + 64);
+                let limits = if cfg.depth > 0 {
+                    Limits {
+                        depth: Some(cfg.depth),
+                        ..Default::default()
+                    }
+                } else {
+                    Limits {
+                        nodes: Some(cfg.nodes.max(1)),
+                        ..Default::default()
+                    }
+                };
+                let mut games_played = 0u32;
                 loop {
                     let id = next_game.fetch_add(1, Ordering::Relaxed);
                     if id >= cfg.games {
                         break;
                     }
+                    if cfg.tt_clear_every != 0 && games_played % cfg.tt_clear_every == 0 {
+                        searcher.clear();
+                    }
+                    games_played += 1;
                     let mut rng =
                         Rng::new(cfg.seed ^ (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                     let a_is_white = id % 2 == 0;
@@ -158,6 +178,8 @@ pub fn run(cfg: &ArenaConfig) -> io::Result<MatchStats> {
                         &openings,
                         &mut rng,
                         a_is_white,
+                        &limits,
+                        &mut keys,
                     );
                     stats.games += 1;
                     match winner {
@@ -216,6 +238,7 @@ pub fn run(cfg: &ArenaConfig) -> io::Result<MatchStats> {
 }
 
 /// Plays one game; returns the winner color, or None for a draw.
+#[allow(clippy::too_many_arguments)]
 fn play_game(
     cfg: &ArenaConfig,
     searcher: &mut Searcher,
@@ -224,9 +247,12 @@ fn play_game(
     openings: &[Vec<crate::board::Move>],
     rng: &mut Rng,
     a_is_white: bool,
+    limits: &Limits,
+    keys: &mut Vec<u64>,
 ) -> Option<usize> {
     let mut pos = Position::startpos();
-    let mut keys = vec![pos.key];
+    keys.clear();
+    keys.push(pos.key);
     let mut ply: u32 = 0;
 
     if !openings.is_empty() {
@@ -237,18 +263,6 @@ fn play_game(
             ply += 1;
         }
     }
-
-    let limits = if cfg.depth > 0 {
-        Limits {
-            depth: Some(cfg.depth),
-            ..Default::default()
-        }
-    } else {
-        Limits {
-            nodes: Some(cfg.nodes.max(1)),
-            ..Default::default()
-        }
-    };
 
     let mut resign_streak = 0u32;
     loop {
@@ -262,7 +276,7 @@ fn play_game(
             };
         }
         if pos.halfmove >= 100
-            || keys.iter().filter(|&&k| k == pos.key).count() >= 3
+            || threefold_repetition(keys, pos.halfmove)
             || insufficient_material(&pos)
             || ply >= cfg.max_ply
         {
@@ -272,7 +286,7 @@ fn play_game(
         let stm = pos.side_to_move();
         let a_to_move = (stm == 0) == a_is_white;
         let eval: &mut dyn Evaluator = if a_to_move { eval_a } else { eval_b };
-        let result = searcher.search(&mut pos, &limits, eval, &mut |_| {});
+        let result = searcher.search(&mut pos, limits, eval, &mut |_| {});
 
         if ply > 20 && result.score <= -900 {
             resign_streak += 1;
@@ -314,6 +328,7 @@ pub fn config_from_args(args: &[String]) -> Result<ArenaConfig, String> {
             "--max-ply" => cfg.max_ply = value.parse().map_err(|_| "bad --max-ply")?,
             "--hash" => cfg.hash_mb = value.parse().map_err(|_| "bad --hash")?,
             "--workers" => cfg.workers = value.parse().map_err(|_| "bad --workers")?,
+            "--clear-every" => cfg.tt_clear_every = value.parse().map_err(|_| "bad --clear-every")?,
             other => return Err(format!("unknown arena flag {other}")),
         }
         i += 2;

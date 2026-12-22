@@ -47,15 +47,15 @@ impl Record {
         ply: u8,
         game_id: u32,
     ) -> Record {
-        let mut board = [0u8; 32];
-        for sq in 0..64usize {
+        // 15 (= empty) in both nibbles, then overwrite the occupied squares.
+        let mut board = [0xFFu8; 32];
+        let mut occ = pos.occupancy();
+        while occ != 0 {
+            let sq = occ.trailing_zeros() as usize;
+            occ &= occ - 1;
             let pc = pos.mailbox[sq];
-            let code: u8 = if pc == 0 {
-                15
-            } else {
-                (piece_color(pc) * 6 + piece_type(pc) - 1) as u8
-            };
-            board[sq / 2] |= code << (4 * (sq % 2));
+            let code = (piece_color(pc) * 6 + piece_type(pc) - 1) as u8;
+            board[sq / 2] = (board[sq / 2] & !(0xF << (4 * (sq % 2)))) | (code << (4 * (sq % 2)));
         }
         Record {
             board,
@@ -118,6 +118,13 @@ impl Record {
 
     pub fn to_bytes(&self) -> [u8; RECORD_SIZE] {
         let mut b = [0u8; RECORD_SIZE];
+        self.encode_into(&mut b);
+        b
+    }
+
+    /// Serializes into `b` (exactly `RECORD_SIZE` bytes); the inverse of
+    /// `from_bytes`.
+    pub fn encode_into(&self, b: &mut [u8; RECORD_SIZE]) {
         b[0..32].copy_from_slice(&self.board);
         b[32] = self.side;
         b[33] = self.castling;
@@ -129,7 +136,6 @@ impl Record {
         b[40..42].copy_from_slice(&self.best.to_le_bytes());
         b[42..44].copy_from_slice(&self.score.to_le_bytes());
         b[44..48].copy_from_slice(&self.game_id.to_le_bytes());
-        b
     }
 
     pub fn from_bytes(b: &[u8; RECORD_SIZE]) -> Record {
@@ -154,17 +160,38 @@ impl Record {
 /// Writes a header followed by records.
 pub struct RecordWriter<W: Write> {
     inner: W,
+    /// Reused staging buffer for batched writes.
+    buf: Vec<u8>,
 }
 
 impl<W: Write> RecordWriter<W> {
     pub fn new(mut inner: W) -> io::Result<RecordWriter<W>> {
         inner.write_all(&MAGIC)?;
         inner.write_all(&VERSION.to_le_bytes())?;
-        Ok(RecordWriter { inner })
+        Ok(RecordWriter {
+            inner,
+            buf: Vec::new(),
+        })
     }
 
     pub fn write(&mut self, rec: &Record) -> io::Result<()> {
         self.inner.write_all(&rec.to_bytes())
+    }
+
+    /// Writes many records with a single underlying write (one per game in
+    /// self-play instead of one per position).
+    pub fn write_all(&mut self, recs: &[Record]) -> io::Result<()> {
+        self.buf.clear();
+        self.buf.reserve(recs.len() * RECORD_SIZE);
+        for rec in recs {
+            let start = self.buf.len();
+            self.buf.resize(start + RECORD_SIZE, 0);
+            let slot: &mut [u8; RECORD_SIZE] = (&mut self.buf[start..])
+                .try_into()
+                .expect("resized to RECORD_SIZE");
+            rec.encode_into(slot);
+        }
+        self.inner.write_all(&self.buf)
     }
 
     pub fn flush(&mut self) -> io::Result<()> {

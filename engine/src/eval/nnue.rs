@@ -163,24 +163,53 @@ impl NnueEvaluator {
                 refresh_perspective(&mut self.acc[p], &self.weights, pos, p);
             }
         }
-        self.stack.push(self.acc);
 
-        if piece_type(pos.mailbox[mv.from() as usize]) == KING {
+        let is_king = piece_type(pos.mailbox[mv.from() as usize]) == KING;
+
+        // Plan the update first and prefetch every FT row it will touch, so
+        // the memory latency overlaps with saving the accumulator below.
+        let mut plan = [([(0usize, false); 4], 0usize); 2];
+        let mut refresh = [false; 2];
+        let mut after = None;
+        if is_king {
             // A king move (including castling) changes the anchor of its
             // perspective, so that perspective is rebuilt from the position
             // after the move. The other perspective is updated incrementally.
-            let mut after = *pos;
-            after.make_move(mv);
+            let mut a = *pos;
+            a.make_move(mv);
             for p in 0..2 {
-                if after.kings[p] != pos.kings[p] {
-                    refresh_perspective(&mut self.acc[p], &self.weights, &after, p);
+                if a.kings[p] != pos.kings[p] {
+                    refresh[p] = true;
                 } else {
-                    update_perspective(&mut self.acc[p], &self.weights, pos, mv, p);
+                    plan[p] = move_deltas(pos, mv, p);
                 }
             }
+            after = Some(a);
         } else {
             for p in 0..2 {
-                update_perspective(&mut self.acc[p], &self.weights, pos, mv, p);
+                plan[p] = move_deltas(pos, mv, p);
+            }
+        }
+        for p in 0..2 {
+            if !refresh[p] {
+                for &(feature, _) in &plan[p].0[..plan[p].1] {
+                    prefetch_feature(&self.weights, feature);
+                }
+            }
+        }
+
+        self.stack.push(self.acc);
+
+        for p in 0..2 {
+            if refresh[p] {
+                refresh_perspective(
+                    &mut self.acc[p],
+                    &self.weights,
+                    after.as_ref().expect("king move has a successor position"),
+                    p,
+                );
+            } else {
+                apply_deltas(&mut self.acc[p], &self.weights, &plan[p].0[..plan[p].1]);
             }
         }
     }
@@ -242,76 +271,146 @@ fn feature_index(king_sq: u8, pc: u8, sq: u8, perspective: usize) -> usize {
     king * KING_STRIDE + slot_of(pc, perspective) * 64 + piece
 }
 
+/// Prefetches the FT row of `feature` (512 bytes = 8 cache lines) into L1.
+/// Two lines are enough to get the hardware prefetcher going on each half.
 #[inline]
-fn add_row(acc: &mut Accumulator, row: &[i16]) {
-    debug_assert_eq!(row.len(), FT_OUT);
+fn prefetch_feature(weights: &NetworkWeights, feature: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let p = unsafe { weights.ft_weights.as_ptr().add(feature * FT_OUT) } as *const i8;
+        // SAFETY: prefetch never faults, even for an invalid hint address.
+        unsafe {
+            _mm_prefetch(p, _MM_HINT_T0);
+            _mm_prefetch(p.add(256), _MM_HINT_T0);
+        }
+    }
+    let _ = (weights, feature);
+}
+
+/// Applies signed feature deltas to one accumulator in a single pass over it:
+/// `(feature, true)` adds that FT row, `(feature, false)` subtracts it. One
+/// pass per move instead of one pass per feature cuts the accumulator
+/// load/store traffic by the number of features.
+#[inline]
+fn apply_deltas(acc: &mut Accumulator, weights: &NetworkWeights, deltas: &[(usize, bool)]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 support was detected at runtime; both slices have
-            // FT_OUT i16 elements.
-            unsafe { add_row_avx2(acc, row) };
+            // SAFETY: AVX2 support was detected at runtime; every feature
+            // index is in range and acc has FT_OUT i16 elements.
+            unsafe {
+                match deltas.len() {
+                    2 => apply2_avx2(acc, weights, deltas[0], deltas[1]),
+                    3 => apply3_avx2(acc, weights, deltas[0], deltas[1], deltas[2]),
+                    4 => apply4_avx2(acc, weights, deltas[0], deltas[1], deltas[2], deltas[3]),
+                    _ => apply_deltas_avx2(acc, weights, deltas),
+                }
+            }
             return;
         }
     }
-    for (a, &w) in acc.iter_mut().zip(row) {
-        *a = a.wrapping_add(w);
+    for (i, a) in acc.iter_mut().enumerate() {
+        let mut v = *a;
+        for &(feature, add) in deltas {
+            let w = weights.ft_weights[feature * FT_OUT + i];
+            v = if add { v.wrapping_add(w) } else { v.wrapping_sub(w) };
+        }
+        *a = v;
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+macro_rules! apply_avx2 {
+    ($name:ident, $($d:ident),+) => {
+        /// SAFETY: caller checked AVX2 support; every feature index is in range.
+        #[target_feature(enable = "avx2")]
+        unsafe fn $name(acc: &mut Accumulator, weights: &NetworkWeights, $($d: (usize, bool)),+) {
+            use std::arch::x86_64::*;
+            let ap = acc.as_mut_ptr() as *mut __m256i;
+            let wp = weights.ft_weights.as_ptr();
+            for i in 0..FT_OUT / 16 {
+                let mut a = _mm256_loadu_si256(ap.add(i));
+                $(
+                    let w = _mm256_loadu_si256(wp.add($d.0 * FT_OUT + i * 16) as *const __m256i);
+                    a = if $d.1 {
+                        _mm256_add_epi16(a, w)
+                    } else {
+                        _mm256_sub_epi16(a, w)
+                    };
+                )+
+                _mm256_storeu_si256(ap.add(i), a);
+            }
+        }
+    };
+}
+#[cfg(target_arch = "x86_64")]
+apply_avx2!(apply2_avx2, d0, d1);
+#[cfg(target_arch = "x86_64")]
+apply_avx2!(apply3_avx2, d0, d1, d2);
+#[cfg(target_arch = "x86_64")]
+apply_avx2!(apply4_avx2, d0, d1, d2, d3);
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_deltas_avx2(
+    acc: &mut Accumulator,
+    weights: &NetworkWeights,
+    deltas: &[(usize, bool)],
+) {
+    use std::arch::x86_64::*;
+    let ap = acc.as_mut_ptr() as *mut __m256i;
+    let wp = weights.ft_weights.as_ptr();
+    for i in 0..FT_OUT / 16 {
+        let mut a = _mm256_loadu_si256(ap.add(i));
+        for &(feature, add) in deltas {
+            let w = _mm256_loadu_si256(wp.add(feature * FT_OUT + i * 16) as *const __m256i);
+            a = if add {
+                _mm256_add_epi16(a, w)
+            } else {
+                _mm256_sub_epi16(a, w)
+            };
+        }
+        _mm256_storeu_si256(ap.add(i), a);
+    }
+}
+
+/// Adds several FT rows to one accumulator in a single pass (used to rebuild
+/// a perspective).
 #[inline]
-fn sub_row(acc: &mut Accumulator, row: &[i16]) {
-    debug_assert_eq!(row.len(), FT_OUT);
+fn apply_adds(acc: &mut Accumulator, weights: &NetworkWeights, features: &[usize]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 support was detected at runtime; both slices have
-            // FT_OUT i16 elements.
-            unsafe { sub_row_avx2(acc, row) };
+            // SAFETY: AVX2 support was detected at runtime; every feature
+            // index is in range and acc has FT_OUT i16 elements.
+            unsafe { apply_adds_avx2(acc, weights, features) };
             return;
         }
     }
-    for (a, &w) in acc.iter_mut().zip(row) {
-        *a = a.wrapping_sub(w);
+    for (i, a) in acc.iter_mut().enumerate() {
+        let mut v = *a;
+        for &feature in features {
+            v = v.wrapping_add(weights.ft_weights[feature * FT_OUT + i]);
+        }
+        *a = v;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn add_row_avx2(acc: &mut Accumulator, row: &[i16]) {
+unsafe fn apply_adds_avx2(acc: &mut Accumulator, weights: &NetworkWeights, features: &[usize]) {
     use std::arch::x86_64::*;
     let ap = acc.as_mut_ptr() as *mut __m256i;
-    let rp = row.as_ptr() as *const __m256i;
+    let wp = weights.ft_weights.as_ptr();
     for i in 0..FT_OUT / 16 {
-        let a = _mm256_loadu_si256(ap.add(i));
-        let w = _mm256_loadu_si256(rp.add(i));
-        _mm256_storeu_si256(ap.add(i), _mm256_add_epi16(a, w));
+        let mut a = _mm256_loadu_si256(ap.add(i));
+        for &feature in features {
+            let w = _mm256_loadu_si256(wp.add(feature * FT_OUT + i * 16) as *const __m256i);
+            a = _mm256_add_epi16(a, w);
+        }
+        _mm256_storeu_si256(ap.add(i), a);
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn sub_row_avx2(acc: &mut Accumulator, row: &[i16]) {
-    use std::arch::x86_64::*;
-    let ap = acc.as_mut_ptr() as *mut __m256i;
-    let rp = row.as_ptr() as *const __m256i;
-    for i in 0..FT_OUT / 16 {
-        let a = _mm256_loadu_si256(ap.add(i));
-        let w = _mm256_loadu_si256(rp.add(i));
-        _mm256_storeu_si256(ap.add(i), _mm256_sub_epi16(a, w));
-    }
-}
-
-#[inline]
-fn add_feature(acc: &mut Accumulator, weights: &NetworkWeights, feature: usize) {
-    let start = feature * FT_OUT;
-    add_row(acc, &weights.ft_weights[start..start + FT_OUT]);
-}
-
-#[inline]
-fn remove_feature(acc: &mut Accumulator, weights: &NetworkWeights, feature: usize) {
-    let start = feature * FT_OUT;
-    sub_row(acc, &weights.ft_weights[start..start + FT_OUT]);
 }
 
 /// Rebuilds one perspective from the full board.
@@ -324,6 +423,9 @@ fn refresh_perspective(
     debug_assert_eq!(weights.ft_bias.len(), FT_OUT);
     acc.copy_from_slice(&weights.ft_bias);
     let base = orient(perspective, pos.kings[perspective]) as usize * KING_STRIDE;
+    // At most 31 pieces other than the perspective's own king have features.
+    let mut features = [0usize; 32];
+    let mut n = 0;
     for sq in 0..64 {
         let pc = pos.mailbox[sq];
         if pc == 0 {
@@ -341,23 +443,20 @@ fn refresh_perspective(
         } else {
             5 + pt - 1
         };
-        add_feature(
-            acc,
-            weights,
-            base + slot * 64 + orient(perspective, sq as u8) as usize,
-        );
+        features[n] = base + slot * 64 + orient(perspective, sq as u8) as usize;
+        n += 1;
     }
+    for &feature in &features[..n] {
+        prefetch_feature(weights, feature);
+    }
+    apply_adds(acc, weights, &features[..n]);
 }
 
-/// Applies the feature changes of `mv` to one perspective whose king did not
-/// move. `pos` is the position before the move.
-fn update_perspective(
-    acc: &mut Accumulator,
-    weights: &NetworkWeights,
-    pos: &Position,
-    mv: Move,
-    perspective: usize,
-) {
+/// Feature changes of `mv` for one perspective whose king did not move, as
+/// `(feature, add)` pairs. `pos` is the position before the move.
+fn move_deltas(pos: &Position, mv: Move, perspective: usize) -> ([(usize, bool); 4], usize) {
+    let mut out = [(0usize, false); 4];
+    let mut n = 0;
     let from = mv.from();
     let to = mv.to();
     let pc = pos.mailbox[from as usize];
@@ -382,30 +481,24 @@ fn update_perspective(
     };
     let king = pos.kings[perspective];
 
-    remove_feature(acc, weights, feature_index(king, pc, from, perspective));
+    out[n] = (feature_index(king, pc, from, perspective), false);
+    n += 1;
     if captured != 0 {
-        remove_feature(
-            acc,
-            weights,
-            feature_index(king, captured, cap_sq, perspective),
-        );
+        out[n] = (feature_index(king, captured, cap_sq, perspective), false);
+        n += 1;
     }
-    add_feature(acc, weights, feature_index(king, new_pc, to, perspective));
+    out[n] = (feature_index(king, new_pc, to, perspective), true);
+    n += 1;
 
     if pt == KING && (to as isize - from as isize).abs() == 2 {
         let (rook_from, rook_to) = castle_rook_squares(to);
         let rook = pos.mailbox[rook_from as usize];
-        remove_feature(
-            acc,
-            weights,
-            feature_index(king, rook, rook_from, perspective),
-        );
-        add_feature(
-            acc,
-            weights,
-            feature_index(king, rook, rook_to, perspective),
-        );
+        out[n] = (feature_index(king, rook, rook_from, perspective), false);
+        n += 1;
+        out[n] = (feature_index(king, rook, rook_to, perspective), true);
+        n += 1;
     }
+    (out, n)
 }
 
 /// Rook squares of a castling move, keyed by the king destination.
@@ -438,11 +531,41 @@ fn fill_activations(acc: &[Accumulator; 2], pos: &Position, act: &mut [i32; INPU
 /// Same as `fill_activations`, but writes i16 directly.
 #[inline]
 fn fill_activations16(acc: &[Accumulator; 2], stm: usize, act: &mut [i16; INPUTS]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was detected at runtime; the accumulators
+            // have FT_OUT i16 each and `act` has INPUTS = 2 * FT_OUT.
+            unsafe { fill_activations16_avx2(acc, stm, act) };
+            return;
+        }
+    }
     for (a, &v) in act[..FT_OUT].iter_mut().zip(&acc[stm]) {
         *a = v.clamp(0, 255);
     }
     for (a, &v) in act[FT_OUT..].iter_mut().zip(&acc[stm ^ 1]) {
         *a = v.clamp(0, 255);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_activations16_avx2(
+    acc: &[Accumulator; 2],
+    stm: usize,
+    act: &mut [i16; INPUTS],
+) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_si256();
+    let max = _mm256_set1_epi16(255);
+    for p in 0..2 {
+        let src = acc[stm ^ p].as_ptr();
+        let dst = act.as_mut_ptr().add(p * FT_OUT);
+        for i in 0..FT_OUT / 16 {
+            let v = _mm256_loadu_si256(src.add(i * 16) as *const __m256i);
+            let c = _mm256_min_epi16(_mm256_max_epi16(v, zero), max);
+            _mm256_storeu_si256(dst.add(i * 16) as *mut __m256i, c);
+        }
     }
 }
 
@@ -641,11 +764,18 @@ mod tests {
 
     #[test]
     fn accumulator_arithmetic_wraps() {
+        let ev = evaluator();
         let mut acc = [i16::MAX; FT_OUT];
-        let row = [1i16; FT_OUT];
-        super::add_row(&mut acc, &row);
-        assert!(acc.iter().all(|&a| a == i16::MIN));
-        super::sub_row(&mut acc, &row);
+        let mut expected = acc;
+        for (e, &w) in expected.iter_mut().zip(&ev.weights.ft_weights[..FT_OUT]) {
+            *e = e.wrapping_add(w);
+        }
+        // The synthetic row mixes signs, so some lanes must have wrapped.
+        assert!(ev.weights.ft_weights[..FT_OUT].iter().any(|&w| w > 0));
+        assert!(expected.iter().any(|&e| e < 0));
+        super::apply_deltas(&mut acc, &ev.weights, &[(0, true)]);
+        assert_eq!(acc, expected);
+        super::apply_deltas(&mut acc, &ev.weights, &[(0, false)]);
         assert!(acc.iter().all(|&a| a == i16::MAX));
     }
 

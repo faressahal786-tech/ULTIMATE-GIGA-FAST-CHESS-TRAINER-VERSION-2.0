@@ -265,7 +265,7 @@ pub fn handle(engine: &mut Engine, line: &str) -> Result<bool, String> {
     let rest = parts.next().unwrap_or("").trim();
     match cmd {
         "uci" => {
-            println!("id name Pawnstorm 0.13.0");
+            println!("id name Pawnstorm 0.14.0");
             println!("id author Pawnstorm Team");
             println!("option name Hash type spin default 64 min 1 max 8192");
             println!("option name EvalFile type string default <empty>");

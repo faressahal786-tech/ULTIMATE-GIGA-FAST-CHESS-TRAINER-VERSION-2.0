@@ -6,7 +6,7 @@
 //! side-to-move perspective.
 
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
@@ -45,6 +45,9 @@ pub struct SelfPlayConfig {
     pub random_plies: u32,
     /// Transposition table size per worker in MB.
     pub hash_mb: usize,
+    /// Clear each worker's transposition table every N games (0 = never;
+    /// entries from older games are aged out by the search generation).
+    pub tt_clear_every: u32,
 }
 
 impl Default for SelfPlayConfig {
@@ -62,6 +65,7 @@ impl Default for SelfPlayConfig {
             resign: true,
             random_plies: 8,
             hash_mb: 64,
+            tt_clear_every: 0,
         }
     }
 }
@@ -204,22 +208,36 @@ fn worker(
 ) -> io::Result<SelfPlayStats> {
     let path = format!("{stem}-w{worker_id}.bin");
     let file = File::create(&path)?;
-    let mut writer = RecordWriter::new(BufWriter::new(file))?;
+    let mut writer = RecordWriter::new(BufWriter::with_capacity(1 << 20, file))?;
     let mut searcher = Searcher::new(cfg.hash_mb);
     let mut eval = eval_kind.make()?;
     let mut stats = SelfPlayStats::default();
+    // Reused across games: no per-game heap traffic.
+    let mut keys: Vec<u64> = Vec::with_capacity(cfg.max_ply as usize + 64);
+    let mut records: Vec<Record> = Vec::with_capacity(cfg.max_ply as usize + 16);
+    let mut games_played = 0u32;
 
     loop {
         let game_id = next_game.fetch_add(1, Ordering::Relaxed);
         if game_id >= cfg.games {
             break;
         }
-        let mut rng = Rng::new(cfg.seed ^ (game_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        searcher.clear();
-        let (records, winner, plies) = play_game(cfg, &mut searcher, &mut *eval, openings, &mut rng, game_id);
-        for rec in &records {
-            writer.write(rec)?;
+        if cfg.tt_clear_every != 0 && games_played % cfg.tt_clear_every == 0 {
+            searcher.clear();
         }
+        games_played += 1;
+        let mut rng = Rng::new(cfg.seed ^ (game_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let (winner, plies) = play_game(
+            cfg,
+            &mut searcher,
+            &mut *eval,
+            openings,
+            &mut rng,
+            game_id,
+            &mut keys,
+            &mut records,
+        );
+        writer.write_all(&records)?;
         writer.flush()?;
         stats.games += 1;
         stats.positions += records.len() as u64;
@@ -233,8 +251,27 @@ fn worker(
     Ok(stats)
 }
 
-/// Plays one game. Returns (records with results filled, winner color or None
-/// for a draw, number of plies).
+/// True when the current position occurred three times. Only positions since
+/// the last irreversible move (halfmove clock) can repeat, so scanning that
+/// window is equivalent to scanning the whole game history.
+#[inline]
+pub(crate) fn threefold_repetition(keys: &[u64], halfmove: u16) -> bool {
+    let Some(&key) = keys.last() else {
+        return false;
+    };
+    let window = (halfmove as usize + 1).min(keys.len());
+    keys[keys.len() - window..]
+        .iter()
+        .filter(|&&k| k == key)
+        .count()
+        >= 3
+}
+
+/// Plays one game into `records` (results back-filled). Returns the winner
+/// color (None for a draw) and the number of plies.
+///
+/// `keys` and `records` are caller-owned scratch buffers reused across games.
+#[allow(clippy::too_many_arguments)]
 fn play_game(
     cfg: &SelfPlayConfig,
     searcher: &mut Searcher,
@@ -242,10 +279,13 @@ fn play_game(
     openings: &[Vec<Move>],
     rng: &mut Rng,
     game_id: u32,
-) -> (Vec<Record>, Option<usize>, u32) {
+    keys: &mut Vec<u64>,
+    records: &mut Vec<Record>,
+) -> (Option<usize>, u32) {
     let mut pos = Position::startpos();
-    let mut keys = vec![pos.key];
-    let mut records: Vec<Record> = Vec::new();
+    keys.clear();
+    keys.push(pos.key);
+    records.clear();
     let mut ply: u32 = 0;
 
     if !openings.is_empty() {
@@ -256,6 +296,18 @@ fn play_game(
             ply += 1;
         }
     }
+
+    let limits = if cfg.depth > 0 {
+        Limits {
+            depth: Some(cfg.depth),
+            ..Default::default()
+        }
+    } else {
+        Limits {
+            nodes: Some(cfg.nodes.max(1)),
+            ..Default::default()
+        }
+    };
 
     let mut random_left = cfg.random_plies;
     let mut resign_streak = 0u32;
@@ -273,7 +325,7 @@ fn play_game(
             break;
         }
         if pos.halfmove >= 100
-            || keys.iter().filter(|&&k| k == pos.key).count() >= 3
+            || threefold_repetition(keys, pos.halfmove)
             || insufficient_material(&pos)
             || ply >= cfg.max_ply
         {
@@ -290,17 +342,6 @@ fn play_game(
             continue;
         }
 
-        let limits = if cfg.depth > 0 {
-            Limits {
-                depth: Some(cfg.depth),
-                ..Default::default()
-            }
-        } else {
-            Limits {
-                nodes: Some(cfg.nodes.max(1)),
-                ..Default::default()
-            }
-        };
         let result = searcher.search(&mut pos, &limits, eval, &mut |_| {});
 
         if cfg.resign && ply > 20 && result.score <= -900 {
@@ -344,7 +385,7 @@ fn play_game(
     }
 
     // Back-fill the game result from each record's side-to-move perspective.
-    for rec in &mut records {
+    for rec in records.iter_mut() {
         rec.result = match winner {
             Some(w) => {
                 if rec.side as usize == w {
@@ -356,7 +397,7 @@ fn play_game(
             None => 0,
         };
     }
-    (records, winner, ply)
+    (winner, ply)
 }
 
 fn insufficient_material(pos: &Position) -> bool {
@@ -451,6 +492,7 @@ pub fn config_from_args(args: &[String]) -> Result<SelfPlayConfig, String> {
                 cfg.random_plies = value.parse().map_err(|_| "bad --random-plies")?
             }
             "--hash" => cfg.hash_mb = value.parse().map_err(|_| "bad --hash")?,
+            "--clear-every" => cfg.tt_clear_every = value.parse().map_err(|_| "bad --clear-every")?,
             other => return Err(format!("unknown selfplay flag {other}")),
         }
         i += 2;

@@ -296,6 +296,16 @@ pub(crate) struct AttackTables {
     /// share a rank, file or diagonal (0 otherwise). Indexed in movegen for
     /// pin lines and check masks.
     pub(crate) between: [Bitboard; 4096],
+    /// Empty-board sliding attacks from every square, used by the pin scanner.
+    pub(crate) rook_empty: [Bitboard; 64],
+    pub(crate) bishop_empty: [Bitboard; 64],
+    /// `zone_rook[k]` / `zone_bishop[k]`: union of the rook / bishop rays from
+    /// every square of the king danger zone around `k` (the king's
+    /// neighbourhood plus the castling path on the home squares). A slider
+    /// outside these masks cannot attack the zone, so movegen can skip its
+    /// attack lookup.
+    pub(crate) zone_rook: [Bitboard; 64],
+    pub(crate) zone_bishop: [Bitboard; 64],
     pub(crate) rook: Slider,
     pub(crate) bishop: Slider,
 }
@@ -316,6 +326,28 @@ static TABLES: LazyLock<AttackTables> = LazyLock::new(|| {
         pawn[0][sq] = leaper_attacks(sq as u8, &WHITE_PAWN_DELTAS);
         pawn[1][sq] = leaper_attacks(sq as u8, &BLACK_PAWN_DELTAS);
     }
+    let mut zone_rook = [0u64; 64];
+    let mut zone_bishop = [0u64; 64];
+    let mut rook_empty = [0u64; 64];
+    let mut bishop_empty = [0u64; 64];
+    for k in 0..64u8 {
+        rook_empty[k as usize] = sliding_attacks(k, 0, &ROOK_DIRS);
+        bishop_empty[k as usize] = sliding_attacks(k, 0, &BISHOP_DIRS);
+        let mut zone = king[k as usize] | bb(k);
+        // Castling transit and destination squares must be included: the
+        // castling legality test reads the danger map there.
+        if k == 4 {
+            zone |= bb(2) | bb(3) | bb(5) | bb(6);
+        } else if k == 60 {
+            zone |= bb(58) | bb(59) | bb(61) | bb(62);
+        }
+        let mut z = zone;
+        while z != 0 {
+            let s = crate::board::bitboard::pop_lsb(&mut z);
+            zone_rook[k as usize] |= sliding_attacks(s, 0, &ROOK_DIRS);
+            zone_bishop[k as usize] |= sliding_attacks(s, 0, &BISHOP_DIRS);
+        }
+    }
     // Keep the table layout consistent with the compiled attack path: if the
     // build enables BMI2, pext tables are always used.
     let use_pext = cfg!(target_feature = "bmi2") || bmi2_available();
@@ -326,6 +358,10 @@ static TABLES: LazyLock<AttackTables> = LazyLock::new(|| {
         king,
         pawn,
         between,
+        zone_rook,
+        zone_bishop,
+        rook_empty,
+        bishop_empty,
         rook,
         bishop,
     }
@@ -399,6 +435,14 @@ mod tests {
         // A pawn on the a-file only attacks one square.
         assert_eq!(pawn_attacks(0, 0), bb(9));
         assert_eq!(pawn_attacks(1, 63), bb(54));
+    }
+
+    #[test]
+    fn empty_rays_match_slider_attacks() {
+        for sq in 0..64u8 {
+            assert_eq!(TABLES.rook_empty[sq as usize], rook_attacks(sq, 0));
+            assert_eq!(TABLES.bishop_empty[sq as usize], bishop_attacks(sq, 0));
+        }
     }
 
     #[test]
