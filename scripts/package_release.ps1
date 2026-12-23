@@ -11,6 +11,10 @@ try {
     New-Item -ItemType Directory -Path $stage | Out-Null
 
     Copy-Item "target\release\pawnstorm.exe" $stage
+    if (Test-Path "trainer-cpp\build\ps-trainer.exe") {
+        Copy-Item "trainer-cpp\build\ps-trainer.exe" $stage
+        Copy-Item "trainer-cpp\README.md" (Join-Path $stage "TRAINER-CPP.md")
+    }
     Copy-Item "README.md", "openings.txt" $stage
     Copy-Item -Recurse "docs" $stage
     Copy-Item -Recurse "configs" $stage

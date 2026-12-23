@@ -2,8 +2,8 @@
 
 An **original chess engine and self-play training system** built from
 scratch: bitboard move generation, alpha-beta search, an NNUE-style neural
-evaluation, a self-play data generator, a PyTorch trainer, and a live
-training dashboard.
+evaluation, a self-play data generator, a native C++ trainer (with the original
+PyTorch trainer kept as its reference), and a live training dashboard.
 
 No existing chess engine is used as the engine, teacher, or training
 substitute - all the chess logic, evaluation and training data are our own.
@@ -32,11 +32,14 @@ The engine uses no pretrained chess weights.
   highlighted), engine info (depth/score/PV), move list, undo/hint/flip,
   depth slider and NNUE weight loading. Run the exe with no arguments (or
   `pawnstorm ui`) to open it; `run.cmd` does this on double-click.
-- **Trainer** (`trainer/`): PyTorch model mirroring the NNUE, replay buffer,
-  CPU-first mixed-precision-capable training loop, quantization + export,
-  match-based evaluation and Elo gating, orchestration loop.
+- **Trainer** (`trainer-cpp/`, C++20, CPU only): native rewrite of the training
+  system - hand-written tensors and autograd, replay buffer, AdamW, `.psw`
+  quantization/export, match-based evaluation and Elo gating, orchestration
+  loop and dashboard server, with no external dependencies beyond the C++
+  standard library and Winsock2. The original PyTorch trainer (`trainer/`)
+  stays as the reference implementation and parity oracle.
 - **Dashboard** (`trainer/dashboard/`): live metrics, charts, and
-  pause/resume/save/stop controls.
+  pause/resume/save/stop controls, served by the trainer's dashboard server.
 
 ## Repository layout
 
@@ -50,11 +53,15 @@ pawnstorm/
 │   ├── src/data.rs          PSR1 training record format
 │   ├── src/selfplay.rs      multithreaded self-play generation
 │   └── src/uci.rs           UCI protocol
-├── trainer/                 Python trainer
+├── trainer/                 Python trainer (reference implementation)
 │   ├── pawnstorm_trainer/   config, hardware, data, model, train, export,
 │   │                        evaluate, gating, orchestrator, dashboard server
 │   ├── dashboard/           HTML/CSS/JS dashboard
 │   └── tests/               unit tests
+├── trainer-cpp/             native C++20 trainer (CPU only, no dependencies)
+│   ├── include/ps/          module headers (the contract)
+│   ├── src/                 one .cpp per module + main.cpp (CLI)
+│   └── tests/               unit/integration tests (one executable)
 ├── docs/                    NNUE spec, data formats, benchmarks
 ├── benchmarks/              benchmark harness + history
 ├── scripts/                 PowerShell build/bench/train/dashboard helpers
@@ -64,7 +71,8 @@ pawnstorm/
 ## Quick start
 
 Prerequisites: Rust (GNU toolchain on Windows, see `rust-toolchain.toml`),
-Python 3 with numpy and torch, MSYS2 UCRT GCC for linking on Windows
+Python 3 with numpy and torch (for the Python trainer and parity fixtures),
+MSYS2 UCRT GCC for linking on Windows
 (`.cargo/config.toml` points at the linker wrapper).
 
 ```powershell
@@ -101,8 +109,47 @@ python -m pawnstorm_trainer.orchestrator --run-dir ..\runs\default --generations
 python -m pawnstorm_trainer.dashboard_server --run-dir ..\runs\default --port 8000
 ```
 
+The C++ trainer is built separately (CPU only, no PyTorch):
+
+```powershell
+# build + run its test suite
+powershell -ExecutionPolicy Bypass -File trainer-cpp\build.ps1 -Test
+
+# optimized build
+powershell -ExecutionPolicy Bypass -File trainer-cpp\build.ps1 -Release
+
+# CLI
+trainer-cpp\build\ps-trainer.exe --help
+```
+
 The GPU training path exists (`use_gpu=true` in the config, CUDA + optional AMP), but
 the defaults and everything verified in this workspace run on CPU.
+
+## C++ trainer
+
+`trainer-cpp/` is the native C++20 rewrite of the training system: CPU only,
+no PyTorch, and no external dependencies beyond the C++ standard library and
+Winsock2 for the dashboard. It contains the PSR1/HalfKA2 data pipeline, the
+float NNUE and a hand-written tensor/autograd stack, AdamW, `.psw`
+quantization/export, Elo gating, the orchestrator loop and an HTTP dashboard
+server.
+
+```powershell
+# bootstrap a run directory (gen000 checkpoint + .psw + state/control)
+trainer-cpp\build\ps-trainer.exe init --run-dir runs\cpp
+
+# the loop on a fresh run directory (self-play -> train -> export -> evaluate
+# -> gate), dashboard on :8000; needs the Rust engine: cargo build --release
+trainer-cpp\build\ps-trainer.exe loop --run-dir runs\loop --generations 3 --dashboard
+
+# serve the dashboard for an existing run
+trainer-cpp\build\ps-trainer.exe dashboard --run-dir runs\cpp --port 8000
+```
+
+The loop is also the `ps::Orchestrator` library API, exercised end-to-end by
+the C++ test suite against the Rust engine. See `trainer-cpp/README.md` and
+`docs/CPP_TRAINER.md` for details. The Python trainer in `trainer/` stays as
+the reference implementation.
 
 ## Design notes
 
@@ -117,7 +164,7 @@ the defaults and everything verified in this workspace run on CPU.
   strength.
 - **Quantized integer inference** (i16/i32) keeps evaluation branch-light and
   SIMD-friendly; the exact integer contract is in `docs/NNUE_SPEC.md` so the
-  Rust and Python sides stay in lock-step.
+  Rust, Python and C++ sides stay in lock-step.
 - **Zero-dependency Rust** keeps builds reproducible and fast, and every
   data structure (magic tables, zobrist keys, TT) is generated or owned by
   our own code.
@@ -130,6 +177,11 @@ the defaults and everything verified in this workspace run on CPU.
   consistency, record format round-trips, search mate tests.
 - `python -m unittest discover -s trainer/tests` - data pipeline, model,
   export parity, hardware detection.
+- `powershell -ExecutionPolicy Bypass -File trainer-cpp\build.ps1 -Test` -
+  C++ trainer: every module (tensor/autograd, data, `.psw`, model, losses,
+  optimizer, training, JSON, metrics, gating, HTTP, CLI, orchestrator), a tiny
+  end-to-end generation against the engine, and the Python parity fixture when
+  it has been generated.
 
 ## Benchmarking
 

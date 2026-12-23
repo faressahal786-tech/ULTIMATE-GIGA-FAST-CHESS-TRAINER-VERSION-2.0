@@ -79,32 +79,68 @@ balance for the target hardware.
 The result is back-filled into every record from the side-to-move
 perspective, so one game yields both positive and negative targets.
 
-## 4. Training system (Python + PyTorch)
+## 4. Training system (native C++ trainer, Python reference)
 
-- **Replay buffer** (`data.py`): memory-maps shards, vectorized decoding
-  and HalfKA2 extraction, LRU shard cache with optional `.npz` persistence,
-  uniform batch sampling to CPU tensors.
-- **Model** (`model.py`): float mirror of the NNUE (same feature set and
-  head shapes), sparse feature-transformer gradients (only touched rows
-  update).
-- **Training** (`train.py`): AdamW, smooth-L1 value loss on blended
-  targets (game result + search score), masked cross-entropy policy loss,
-  gradient clipping, checkpoints, JSONL metrics, optional AMP only on
-  CUDA (off by default).
-- **Export** (`export.py`): quantizes to the integer format, fits shifts
-  and output scales by least squares, writes `.psw` + sidecar stats.
-  Parity is tested in both languages: Python float vs Python integer
-  emulation, and Python emulation vs Rust inference (exact on shared
-  positions).
-- **Evaluation and gating** (`evaluate.py`, `gating.py`): the candidate
-  generation plays the current best in the arena (alternating colors,
-  shared openings, fixed depth); Elo and its standard error come from the
-  score; a candidate is accepted only when the lower confidence bound
-  clears the threshold.
-- **Orchestrator** (`orchestrator.py`): the loop self-play -> train ->
-  export -> evaluate -> gate, with state/metrics/control files.
-- **Dashboard**: stdlib HTTP server + vanilla JS reading the same files,
-  with pause/resume/save/stop controls.
+The training system has a native C++20 implementation (`trainer-cpp/`) next
+to the Rust engine; the original Python + PyTorch trainer (`trainer/`) stays
+in the tree as the reference implementation and parity oracle.
+
+**Why C++ and no external dependencies.** Training runs on the CPU, and the
+data pipeline plus the tensor math are the whole cost. The network is small
+and has a fixed shape (shared embedding-sum feature transformer, two dense
+heads, ReLU), so a hand-written tensor/autograd stack is a few hundred lines
+instead of a LibTorch dependency. Keeping it dependency-free means the only
+toolchain is MSYS2 UCRT GCC plus Winsock2 for the dashboard: reproducible
+builds, no CUDA burden, and every kernel is auditable in-tree.
+
+**Modules** (`include/ps/` headers are the contract, `src/` the
+implementations):
+
+- `tensor` / `autograd` / `model` - dense float tensor and kernels, `Dense`
+  and `EmbeddingSum` layers with hand-written backprop, and the float NNUE
+  (`PawnstormNet`) with its PSCK checkpoint format.
+- `data` - PSR1 decoding, HalfKA2 feature extraction, the replay buffer, the
+  blended value target and the from-to policy index.
+- `loss` / `optim` / `train` - smooth-L1 value loss, masked cross-entropy
+  policy loss, AdamW, gradient-norm clipping, and one training step / the
+  step loop with JSONL metrics.
+- `psw` - the `.psw` v2 integer network container and its validated
+  serializer.
+- `json` / `metrics` / `gating` - flat-object JSON, the dashboard files
+  (`metrics.jsonl`, `state.json`, `control.json`), Elo helpers and the gate
+  decision.
+- `orchestrator` - the generation loop; `http` - the dashboard server;
+  `cli` - subcommand parsing for the `ps-trainer` front end (`src/main.cpp`);
+  `util` - paths, files, child processes and time; `spec` - shared constants.
+
+**Data flow.** The `ps-trainer` CLI (`init`, `loop`, `train`, `selfplay`,
+`eval`, `gate`, `dashboard`, `psw`) drives the modules. The Rust engine
+generates self-play PSR1 shards; the orchestrator aggregates them into the
+replay directory; the replay buffer decodes records into `Sample`s (HalfKA2
+indices, counts, result/score, played and best move); `train_step` samples a
+batch, runs forward, both losses, backward, clipping and AdamW; the trained
+`PawnstormNet` is checkpointed and quantized into a `.psw` for the engine; the
+candidate then plays the current best through the engine's arena, and the
+gate promotes it in `state.json` when the lower Elo bound clears the
+threshold. The dashboard reads the same run files over HTTP. The
+run-directory layout and file schemas are shared with the Python trainer
+(`docs/DATA_FORMAT.md` section 3).
+
+**Parity.** The C++ tests pin numbers generated from the Python/PyTorch
+trainer: losses (1e-5), AdamW against `torch.optim.AdamW`, gating (1e-9),
+PSR1/HalfKA2 data and the `.psw` roundtrip. `tests/test_parity.cpp` goes
+further: `dump_for_cpp.py` exports a deterministic Python fixture (records,
+features, seeded model weights, forward outputs, losses and one AdamW step)
+and the C++ trainer must reproduce it within fixed tolerances. The export
+quantizer is currently a simplified port of Python `export.quantize()`
+without the `fit_scales()` least-squares refinement. Details and the current
+gaps: `docs/CPP_TRAINER.md`.
+
+**Python reference.** `trainer/pawnstorm_trainer/` keeps the original
+pipeline: memory-mapped replay with an LRU shard cache, the PyTorch model
+mirror, AdamW training with AMP on CUDA (off by default), quantization with
+`fit_scales`, arena evaluation and Elo gating, the orchestrator and the
+stdlib dashboard server.
 
 ## 5. Performance methodology
 
