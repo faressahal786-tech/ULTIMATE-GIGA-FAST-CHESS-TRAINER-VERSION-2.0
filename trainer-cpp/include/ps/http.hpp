@@ -25,7 +25,7 @@ struct HttpResponse {
 
 class HttpServer {
 public:
-    // `static_dir` is served for non-/api paths (usually trainer/dashboard/),
+    // `static_dir` is served for non-/api paths (usually dashboard/),
     // `run_dir` holds state.json / metrics.jsonl / control.json.
     HttpServer(std::string host, uint16_t port, std::string static_dir, std::string run_dir);
     ~HttpServer();

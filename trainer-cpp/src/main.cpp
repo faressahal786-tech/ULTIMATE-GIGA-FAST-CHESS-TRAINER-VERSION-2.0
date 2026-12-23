@@ -47,7 +47,8 @@ constexpr const char* kVersion = "0.35.0";
 constexpr const char* kUsageInit = "ps-trainer init --run-dir DIR [--config FILE]";
 constexpr const char* kUsageLoop =
     "ps-trainer loop --run-dir DIR --generations N [--config FILE] "
-    "[--dashboard] [--port P] [--device auto|cpu|cuda|gpu]";
+    "[--dashboard] [--port P] [--games N] [--steps N] "
+    "[--device auto|cpu|cuda|gpu]";
 constexpr const char* kUsageTrain =
     "ps-trainer train --data DIR --out-dir DIR --steps N [--batch N] [--lr X] "
     "[--device auto|cpu|cuda|gpu]";
@@ -67,7 +68,7 @@ void print_usage(std::FILE* out)
 {
     std::fprintf(
         out,
-        "Pawnstorm NNUE trainer (C++ rewrite, CPU only).\n\n"
+        "Pawnstorm NNUE trainer (CPU only).\n\n"
         "Usage: %s <command> [options]\n\n"
         "Commands:\n"
         "  init       bootstrap a run directory (generation-0 model)\n"
@@ -99,7 +100,7 @@ constexpr const char* kHelpInit =
 
 constexpr const char* kHelpLoop =
     "usage: ps-trainer loop --run-dir DIR --generations N [--config FILE]\n"
-    "                       [--dashboard] [--port P]\n"
+    "                       [--dashboard] [--port P] [--games N] [--steps N]\n"
     "\n"
     "Run the training loop: self-play -> train -> export -> evaluate -> gate.\n"
     "Ctrl+C stops the run at the next stage boundary.\n"
@@ -110,8 +111,11 @@ constexpr const char* kHelpLoop =
     "  --config FILE     flat JSON config with RunConfig overrides\n"
     "  --dashboard       serve the web dashboard during the run\n"
     "  --port P          dashboard port (default 8000)\n"
+    "  --games N         self-play games per generation (overrides the config)\n"
+    "  --steps N         training steps per generation (overrides the config)\n"
     "  --device D        auto, cpu, cuda or gpu (this trainer is CPU-only:\n"
-    "                    cuda/gpu are rejected; use the Python trainer for GPU)\n"
+    "                    cuda/gpu are rejected; a CUDA build would require\n"
+    "                    the CUDA toolkit)\n"
     "  -h, --help        show this help\n";
 
 constexpr const char* kHelpTrain =
@@ -128,7 +132,8 @@ constexpr const char* kHelpTrain =
     "  --batch N       batch size (default 256)\n"
     "  --lr X          learning rate (default 0.001)\n"
     "  --device D      auto, cpu, cuda or gpu (this trainer is CPU-only:\n"
-    "                  cuda/gpu are rejected; use the Python trainer for GPU)\n"
+    "                  cuda/gpu are rejected; a CUDA build would require the\n"
+    "                  CUDA toolkit)\n"
     "  --seed N        random seed (default 0)\n"
     "  --config FILE   flat JSON config with TrainConfig overrides\n"
     "  -h, --help      show this help\n";
@@ -238,17 +243,17 @@ std::string resolve_path(const std::string& base, const std::string& path)
     return ps::path_join(base, path);
 }
 
-// The dashboard assets: ./trainer/dashboard from the project root, or the
-// same directory relative to the installed executable.
+// The dashboard assets: ./dashboard from the project root, or the same
+// directory relative to the installed executable.
 std::string find_dashboard_dir()
 {
-    const std::string local = ps::path_join("trainer", "dashboard");
+    const std::string local = "dashboard";
     if (ps::dir_exists(local)) {
         return local;
     }
     std::error_code error;
     const std::string relative =
-        ps::path_join(ps::executable_dir(), "../../trainer/dashboard");
+        ps::path_join(ps::executable_dir(), "../../dashboard");
     const std::filesystem::path canonical =
         std::filesystem::weakly_canonical(relative, error);
     if (!error && ps::dir_exists(canonical.string())) {
@@ -478,6 +483,12 @@ int run_loop(const std::vector<std::string>& args)
     }
     if (options.port) {
         config.dashboard_port = *options.port;
+    }
+    if (options.games) {
+        config.games_per_gen = *options.games;
+    }
+    if (options.steps) {
+        config.steps = *options.steps;
     }
     if (config.project_root.empty()) {
         config.project_root = current_dir();

@@ -1,8 +1,9 @@
 # Pawnstorm NNUE specification (v2)
 
-This is the contract between the Python trainer (`trainer/pawnstorm_trainer/model.py`,
-`export.py`) and the Rust inference (`engine/src/eval/nnue.rs`, `weights.rs`).
-Everything here is original design for Pawnstorm.
+This is the contract between the C++ trainer (`trainer-cpp/src/model.cpp`,
+`psw.cpp` and the quantizer in `orchestrator.cpp`) and the Rust inference
+(`engine/src/eval/nnue.rs`, `weights.rs`). Everything here is original design
+for Pawnstorm.
 
 ## 1. Features: HalfKA2
 
@@ -31,7 +32,7 @@ possible and must be tested (`mirror` swaps colors, flips ranks, swaps side).
 
 `acc[p][s] = ft_bias[s] + sum of ft_weights[f][s] over active features f of perspective p`
 
-- Stored as `i16`, additions use **wrapping** arithmetic (numpy `int16` semantics).
+- Stored as `i16`, additions use **wrapping** arithmetic (two's-complement).
 - Maintained incrementally on make/unmake: for each changed piece (moved piece,
   captured piece, promoted piece, castling rook) remove its old feature and add
   its new one, for both perspectives.
@@ -112,8 +113,8 @@ Then, in this exact order:
 
 Version 1 of the format stored sections 3, 5, 7 and 9 as i16; version 2 stores
 them as i8 (the header shape is unchanged). A file of the wrong version or
-size is rejected by both the Rust loader and the Python reader, so a stale v1
-weight file is never misread.
+size is rejected by both the Rust loader and the C++ trainer's reader, so a
+stale v1 weight file is never misread.
 
 ## 5. Training targets and loss
 
@@ -125,9 +126,9 @@ weight file is never misread.
   Loss: masked cross-entropy over the 4096 from-to logits.
 - total loss = `value_loss + policy_weight * policy_loss` (default 1.0).
 
-## 6. Training model (PyTorch)
+## 6. Training model (float mirror)
 
-Float mirror used for training:
+Float mirror used for training in the C++ trainer:
 
 ```
 ft = Embedding(45056, 256)                     # shared by both perspectives
@@ -141,20 +142,22 @@ transformer is scaled so `1.0` maps to the integer activation maximum `127`
 (default `ft_scale = 127`), which makes the integer clamp equivalent to the
 float clamp.
 
-Sparse updates: only rows touched by the batch receive gradients (use
-`torch.sparse` gradients or scatter-add the per-feature sums manually).
+Sparse updates: only rows touched by the batch receive gradients (scatter-add
+the per-feature sums).
 
 Weight init: FT rows `N(0, 0.02)`, FT bias zero, value/policy hidden layers
 Kaiming-uniform, final value layer zeroed. No pretrained chess weights, ever.
 
 ## 7. Export
 
-`export.py` quantizes the float model to the integer format above:
+The C++ trainer quantizes the float model to the integer format above
+(`quantize_net` in `trainer-cpp/src/orchestrator.cpp`):
 FT weights scaled so float `1.0` maps to integer `127` (default scale 127,
-clipped to i16), dense layers scaled to i8 (clipped to ±127), then chooses
-`shift1..4`, biases and `*_scale` so that
-the integer output approximates the float output in centipawns (fit a single
-scale by least squares on a sample of positions). It writes the `.psw` file and
-a JSON sidecar with the quantization stats. A parity test (`tests/test_nnue_parity.py`)
-must compare the Rust integer evaluation against Python's integer emulation
-(exact) and against the float model (tolerance 8 cp) on random positions.
+clipped to i16), dense layers scaled to i8 (clipped to ±127), then
+`shift1..4`, biases and `*_scale` chosen so that
+the integer output approximates the float output in centipawns. It writes the
+`.psw` file and a JSON sidecar with the quantization stats. The integer
+contract is covered by the Rust tests (`engine/src/eval/nnue.rs`: mirror
+symmetry, incremental updates against a full refresh, AVX2 dispatch against a
+scalar reference) and by the C++ trainer tests (`.psw` roundtrip and
+validation).

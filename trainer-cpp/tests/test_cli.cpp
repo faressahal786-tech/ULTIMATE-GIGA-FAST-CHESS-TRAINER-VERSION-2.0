@@ -88,13 +88,12 @@ void test_parse_device()
     CHECK(choice.auto_selected);
 
     // cuda/gpu are valid device names but this build has no CUDA: the error
-    // points at the Python trainer and the CUDA toolkit.
+    // explains that a CUDA build would need the CUDA toolkit.
     CHECK(!ps::cli::parse_device("cuda", choice, error));
     CHECK(choice.device == ps::cli::Device::cuda);
     CHECK(error.find("CPU-only") != std::string::npos);
-    CHECK(error.find("python -m pawnstorm_trainer.train --device cuda") !=
-          std::string::npos);
     CHECK(error.find("CUDA toolkit") != std::string::npos);
+    CHECK(error.find("Python") == std::string::npos);
 
     error.clear();
     CHECK(!ps::cli::parse_device("gpu", choice, error));
@@ -127,14 +126,18 @@ void test_parse_loop()
     ps::cli::LoopArgs options;
     std::string error;
     CHECK(ps::cli::parse_loop({"--run-dir", "runs/a", "--generations", "3",
-                               "--dashboard", "--port", "9001", "--config",
-                               "cfg.json"},
+                               "--dashboard", "--port", "9001", "--games", "12",
+                               "--steps", "34", "--config", "cfg.json"},
                               options, error));
     CHECK_EQ(options.run_dir, std::string("runs/a"));
     CHECK_EQ(options.generations, 3);
     CHECK(options.dashboard);
     CHECK(options.port.has_value());
     CHECK_EQ(*options.port, 9001);
+    CHECK(options.games.has_value());
+    CHECK_EQ(*options.games, 12);
+    CHECK(options.steps.has_value());
+    CHECK_EQ(*options.steps, 34);
     CHECK_EQ(options.config, std::string("cfg.json"));
 
     CHECK(ps::cli::parse_loop({"--run-dir", "r", "--generations", "0"}, options,
@@ -142,6 +145,8 @@ void test_parse_loop()
     CHECK_EQ(options.generations, 0);
     CHECK(!options.dashboard);
     CHECK(!options.port.has_value());
+    CHECK(!options.games.has_value());
+    CHECK(!options.steps.has_value());
     CHECK(!options.device.auto_selected);
 
     CHECK(ps::cli::parse_loop({"--run-dir", "r", "--generations", "1",
@@ -167,6 +172,10 @@ void test_parse_loop()
     CHECK(!ps::cli::parse_loop({"--run-dir", "r", "--generations", "1", "--port",
                                 "0"},
                                options, error));
+    CHECK(!ps::cli::parse_loop(
+        {"--run-dir", "r", "--generations", "1", "--games", "-1"}, options, error));
+    CHECK(!ps::cli::parse_loop(
+        {"--run-dir", "r", "--generations", "1", "--steps", "x"}, options, error));
 }
 
 void test_parse_train()
@@ -206,7 +215,7 @@ void test_parse_train()
     CHECK(!ps::cli::parse_train({"--data", "d", "--out-dir", "o", "--steps", "5",
                                  "--device", "gpu"},
                                 options, error));
-    CHECK(error.find("pawnstorm_trainer.train") != std::string::npos);
+    CHECK(error.find("CUDA toolkit") != std::string::npos);
 
     CHECK(!ps::cli::parse_train({"--out-dir", "o", "--steps", "5"}, options, error));
     CHECK(!ps::cli::parse_train(

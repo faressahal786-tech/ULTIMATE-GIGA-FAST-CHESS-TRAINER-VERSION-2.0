@@ -1,12 +1,8 @@
 # Pawnstorm C++ trainer (0.30 rewrite)
 
-Native C++20 rewrite of `trainer/` (Python + PyTorch): the NNUE training
-system - data pipeline, float model, autograd, optimizer, `.psw` export,
-gating, orchestration loop and dashboard server - is C++ running on the CPU
-next to the Rust engine.
-
-The Python trainer in `trainer/` stays as the **reference oracle** for parity,
-not as the thing that trains.
+Native C++20 implementation of the NNUE training system - data pipeline,
+float model, autograd, optimizer, `.psw` export, gating, orchestration loop
+and dashboard server - running on the CPU next to the Rust engine.
 
 ## Constraints
 
@@ -20,13 +16,11 @@ not as the thing that trains.
 - **CPU only**: there is no CUDA or GPU code path.
 - The **Rust engine** stays the chess player: self-play, arena matches and
   NNUE inference are `target\release\pawnstorm.exe`.
-- The **Python trainer** in `trainer/` stays as the parity oracle.
 
 ## CPU or GPU?
 
 | Component | Compute |
 |-----------|---------|
-| Python trainer (`trainer/`) | **CUDA supported** - GPU training with PyTorch (cu128 on the RTX 3060) |
 | C++ trainer (`trainer-cpp/`) | **CPU only** - built without CUDA |
 | Rust engine | **CPU only** |
 
@@ -34,12 +28,7 @@ The C++ trainer is built without CUDA, so it always runs on the CPU.
 `train` and `loop` accept `--device auto|cpu|cuda|gpu`: `auto` and `cpu` run
 on the CPU (`auto` also prints a note that there is no CUDA build), while
 `cuda` and `gpu` print an actionable error and exit 2 - a CUDA build would
-require the CUDA toolkit. Use the Python trainer for GPU training:
-
-```powershell
-cd trainer
-python -m pawnstorm_trainer.train --device cuda
-```
+require the CUDA toolkit.
 
 ## Layout
 
@@ -107,10 +96,10 @@ The suite covers every module: tensor kernels, autograd against hand
 computation and finite differences, PSR1/HalfKA2 data, `.psw` roundtrip and
 corruption handling, the model checkpoint, both losses, AdamW, the training
 step, JSON, dashboard files, gating, the HTTP server (including one real
-socket roundtrip), CLI parsing, the cross-language parity check when its
-fixture is present (below), OS helpers and the orchestrator - including a
+socket roundtrip), CLI parsing, OS helpers and the orchestrator - including a
 tiny end-to-end run against the real Rust engine when
-`target\release\pawnstorm.exe` has been built.
+`target\release\pawnstorm.exe` has been built. The suite is 155 tests with
+222,956 checks.
 
 ## Running the CLI
 
@@ -142,10 +131,9 @@ psw        inspect a .psw weight file
 | `dashboard` | `dashboard --run-dir DIR [--port P] [--host H]` | serve the dashboard for one run until Ctrl+C |
 | `psw` | `psw --info FILE` | print the header fields and section sizes of a `.psw` file |
 
-`--config FILE` is a flat JSON document on the model of the Python
-`TrainerConfig`: known keys override the defaults and unknown keys are
-ignored, so one config file works for both trainers (`RunConfig` keys for
-`init`/`loop`, `TrainConfig` keys for `train`).
+`--config FILE` is a flat JSON document: known keys override the defaults
+and unknown keys are ignored (`RunConfig` keys for `init`/`loop`,
+`TrainConfig` keys for `train`).
 
 Typical session from the project root (with the engine built):
 
@@ -169,10 +157,10 @@ trainer-cpp\build\ps-trainer.exe psw --info runs\cpp\models\gen000.psw
 
 ## The orchestrator loop
 
-`ps::Orchestrator` (`include/ps/orchestrator.hpp`) mirrors
-`trainer/pawnstorm_trainer/orchestrator.py`: the Rust engine plays the games,
-the C++ process drives it and owns the run files. `RunConfig` is the C++
-subset of the Python `TrainerConfig` (same defaults for the shared fields).
+`ps::Orchestrator` (`include/ps/orchestrator.hpp`): the Rust engine plays the
+games, the C++ process drives it and owns the run files. `RunConfig` holds the
+loop settings with the same defaults for the shared fields as the original
+trainer config.
 
 **Bootstrap** (`gen 0`): refuse to reuse a `run_dir` that already has a
 `state.json` (a run directory is single-use - there is no resume yet); create
@@ -207,7 +195,7 @@ cleared `control.json`; quantize and export `models/gen000.psw` plus its
 the best checkpoint to `models/checkpoint.ckpt`, `pause` waits (polling every
 2 s) for an explicit `resume` or `stop`. `request_stop()` is the in-process
 equivalent. With `dashboard = true` an `HttpServer` runs on a background
-thread, serving the static `trainer/dashboard/` files plus `/api/state`,
+thread, serving the static `dashboard/` files plus `/api/state`,
 `/api/metrics` and `/api/control` from the run directory.
 
 Exit codes: 0 when the run completes or is stopped, 1 on bootstrap/loop
@@ -237,66 +225,50 @@ because `psw.hpp` only covers file I/O:
 - Shifts: the power-of-two shift closest to each scale product; the output
   scales undo the remainder so the value stays in centipawns.
 
-This follows the Python `export.quantize()` (same FT scale, peak scaling and
-`_shift_for`), but it does **not** run the Python `fit_scales()` refinement
-(least squares over sampled positions using the integer emulation). The
-`.psw` *format* is parity-tested; the C++ quantizer's output quality is not
-claimed to match the Python `quantize + fit_scales` pipeline yet.
+This follows the former Python `export.quantize()` (same FT scale, peak
+scaling and `_shift_for`), but it does **not** run the `fit_scales()`
+refinement (least squares over sampled positions using the integer
+emulation) that the Python exporter used. The `.psw` *format* is tested; the
+C++ quantizer's output quality is not claimed to match the former
+`quantize + fit_scales` pipeline yet.
 
 `models/genNNN.json` is the flat sidecar: dimensions, shifts, scales, file
 size, training stats and (after evaluation) Elo and gate fields. The Rust
 engine consumes the `.psw`; the float checkpoint (`genNNN.ckpt`, PSCK format
 documented in `model.hpp`) is internal to the C++ trainer and is not
-interchangeable with the Python `.pt` checkpoints.
+interchangeable with the former Python `.pt` checkpoints.
 
-## Parity with the Python trainer
+## Parity with the former Python trainer
 
-Parity is verified at two levels.
-
-**Cross-language fixture** (`tests/test_parity.cpp`): the Python reference
-exports a deterministic fixture, driven by `trainer-cpp\parity.ps1` (which
-regenerates it with `dump_for_cpp.py` and runs the parity test), or manually
-with
-`python trainer\pawnstorm_trainer\dump_for_cpp.py --out trainer-cpp\parity`
-and `PS_PARITY_DIR` pointing at the directory (default `parity`). It contains
-16 PSR1 records, the Python HalfKA2 features, the float weights of a seeded
-`PawnstormNet`, Python forward value/logits, losses, AdamW hyperparameters
-and one AdamW parameter delta. The C++ side checks feature indices exactly,
-forward outputs at `1e-4` relative, both losses at `1e-5` and the AdamW
-delta at `1e-5`. Without the fixture the test skips.
-
-**Unit references**: the C++ tests also pin values generated from the
-Python/PyTorch trainer.
+Parity was verified against the Python reference trainer while it existed.
+That trainer has since been removed; the C++ tests keep its hardcoded
+PyTorch-derived reference values:
 
 - **Data**: PSR1 decoding, HalfKA2 features (also cross-checked against a
   naive reference and for mirror consistency), value target and policy index
-  mirror `trainer/tests/test_data.py`.
+  match the original trainer's data tests.
 - **Losses**: smooth-L1 value loss and masked policy cross-entropy match
   PyTorch within `1e-5`.
 - **Optimizer**: AdamW matches `torch.optim.AdamW` (single step, weight
   decay, multiple steps, custom betas); clipping matches
   `clip_grad_norm_`.
 - **Gating**: `elo_from_score`, `elo_error`, `decide` and the `matches.jsonl`
-  fields match `gating.py` (absolute `1e-9` / relative `1e-12`).
+  fields match the original gating rules (absolute `1e-9` / relative `1e-12`).
 - **`.psw`**: roundtrip, exact spec size, byte-identical rewrite of
   `data/random.psw`, and rejection of corrupted files.
 - **Orchestrator**: run-file layout, control handling, engine output
   parsing, bootstrap, stop request and a tiny end-to-end generation with the
   real engine (skipped when it is not built).
 
-Not covered yet: quantizer parity (the C++ `quantize_net` vs Python
-`quantize + fit_scales`) and orchestrator run-file parity. The Python side
-already has Rust-vs-Python integer inference parity
-(`trainer/tests/test_nnue_parity.py`).
+Not covered: quantizer parity (the C++ `quantize_net` vs the former
+`quantize + fit_scales`) and an independent Rust-vs-C++ integer inference
+check.
 
 ## Known gaps
 
 - Export uses the simplified quantizer described above (no `fit_scales`).
-- The Python replay feature cache (`cache/` + `.npz`) is not ported; the C++
-  `ReplayBuffer` caches decoded shards in memory and `cache/` is only part of
-  the run layout.
+- The replay feature cache is not implemented; the C++ `ReplayBuffer` caches
+  decoded shards in memory and `cache/` is only part of the run layout.
 - Training is single-threaded (`TrainConfig::threads` is carried but the step
   loop runs on one thread); self-play parallelism comes from the engine's
   `--workers`.
-- The parity fixture is generated on demand by `trainer-cpp\parity.ps1`;
-  `ps-trainer` itself has no `parity` subcommand.

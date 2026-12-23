@@ -163,9 +163,9 @@ From the recorded run's directory:
   a real loss (8.32, close to ln(4096) for an untrained net).
 - **Simplified quantization.** `orchestrator.cpp` exports `.psw` with the
   simplified C++ quantization (FT values scaled by 127, per-matrix i8 scaling,
-  power-of-two shifts) rather than the Python export's `fit_scales`
-  calibration. The result is a valid, engine-loadable network, but it is not
-  numerically equivalent to the Python export.
+  power-of-two shifts) rather than the `fit_scales` calibration the former
+  Python exporter used. The result is a valid, engine-loadable network, but it
+  is not numerically equivalent to that pipeline.
 - **`evalnnue` is a load check.** The start position evaluated to 0; that shows
   the engine parsed and ran the network, not that its evaluations are accurate.
 - **Dashboard scope.** The live check covers `GET /api/state`, `GET /api/metrics`

@@ -1686,8 +1686,9 @@ impl ChessApp {
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new(
-                        "Auto uses CUDA when the Python trainer + torch find a GPU; \
-                         the C++ trainer is CPU-only.",
+                        "The native C++ trainer is CPU-only: Auto picks the best available \
+                         device and CPU forces the processor. GPU (CUDA) needs a CUDA build \
+                         of the trainer and is rejected otherwise.",
                     )
                     .small()
                     .color(MUTED),
@@ -1723,9 +1724,10 @@ impl ChessApp {
                             })
                             .response
                             .on_hover_text(
-                                "Where the trainer computes: Auto uses CUDA when the Python \
-                                 trainer and torch find a GPU, CPU forces the processor and \
-                                 GPU (CUDA) requires a working CUDA setup",
+                                "Where the trainer computes: Auto picks the best available \
+                                 device, CPU forces the processor. The C++ trainer is \
+                                 CPU-only, so GPU (CUDA) is rejected unless it was built \
+                                 with CUDA.",
                             );
                     });
                     if choice != self.training_device {
@@ -3143,7 +3145,7 @@ fn help_content(ui: &mut egui::Ui) {
     bullet(ui, "Clock: pick Unlimited, 3+2, 5+0 or 10+0 - the clocks count down and flag.");
     bullet(ui, "Opening book: the engine follows openings.txt when the game matches a line.");
     bullet(ui, "Games tab: import a PGN or load an auto-saved game from the games folder.");
-    bullet(ui, "Train tab: start and watch NNUE training on the CPU or GPU.");
+    bullet(ui, "Train tab: start and watch NNUE training with the native C++ trainer (CPU).");
 
     ui.add_space(4.0);
     ui.label(

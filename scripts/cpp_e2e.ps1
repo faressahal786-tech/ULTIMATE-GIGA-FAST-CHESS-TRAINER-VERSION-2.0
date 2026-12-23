@@ -286,7 +286,7 @@ int main(int argc, char** argv)
         const std::string ready = argv[5];
         const std::string stop = argv[6];
         ps::HttpServer server("127.0.0.1", static_cast<uint16_t>(port),
-                              root + "/trainer/dashboard", run_dir);
+                              root + "/dashboard", run_dir);
         if (!server.start()) {
             std::fprintf(stderr, "cannot listen on port %d\n", port);
             return 1;

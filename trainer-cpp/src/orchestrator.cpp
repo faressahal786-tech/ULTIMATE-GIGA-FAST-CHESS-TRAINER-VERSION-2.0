@@ -1,7 +1,7 @@
 // Orchestrator: the training loop (self-play -> train -> export -> evaluate ->
-// gate), mirroring trainer/pawnstorm_trainer/orchestrator.py. The Rust engine
-// plays the games; this process drives it and owns the run files
-// (state.json, metrics.jsonl, control.json, models/genNNN.*). CPU only.
+// gate). The Rust engine plays the games; this process drives it and owns the
+// run files (state.json, metrics.jsonl, control.json, models/genNNN.*).
+// CPU only.
 
 #include "ps/orchestrator.hpp"
 
@@ -44,7 +44,7 @@ constexpr double POLL_INTERVAL_S = 2.0;
 
 // -- control.json helpers -----------------------------------------------------
 
-// control.json with every flag false (Python metrics.make_control reset).
+// control.json with every flag false (a fresh control request set).
 void reset_control(const std::string& run_dir)
 {
     JsonObject control;
@@ -146,7 +146,7 @@ std::vector<int32_t> quantize_bias(const Tensor& bias, int count, double scale)
     return out;
 }
 
-// Power-of-two shift that maps `scale` close to 1 (Python export._shift_for).
+// Power-of-two shift that maps `scale` close to 1.
 uint8_t shift_for(double scale)
 {
     if (!(scale > 0.0) || !std::isfinite(scale)) {
@@ -521,7 +521,7 @@ MatchResult Loop::run_match(int gen, int best_gen)
         throw std::runtime_error("could not parse arena output: see " + log);
     }
 
-    // matches.jsonl (docs/DATA_FORMAT.md section 5), same fields as Python.
+    // matches.jsonl (docs/DATA_FORMAT.md section 5).
     JsonObject record{
         {"gen_a", gen},
         {"gen_b", best_gen},
@@ -773,7 +773,7 @@ void Loop::start_dashboard()
     }
     const std::string root =
         cfg_.project_root.empty() ? std::string(".") : cfg_.project_root;
-    const std::string static_dir = path_join(root, path_join("trainer", "dashboard"));
+    const std::string static_dir = path_join(root, "dashboard");
     auto server = std::make_unique<HttpServer>(
         cfg_.dashboard_host, static_cast<uint16_t>(std::max(1, cfg_.dashboard_port)),
         static_dir, cfg_.run_dir);
@@ -932,9 +932,8 @@ std::string handle_control(const std::string& run_dir, JsonObject& state,
         reset_control(run_dir);
         state["status"] = JsonValue("paused");
         persist_state(run_dir, state);
-        // Poll until the dashboard asks to resume or stop. (Unlike the Python
-        // loop, our own cleared control file does not end the pause: only an
-        // explicit resume does.)
+        // Poll until the dashboard asks to resume or stop. The cleared control
+        // file does not end the pause: only an explicit resume does.
         const int poll_ms =
             static_cast<int>(std::lround(std::max(0.001, poll_interval_s) * 1000.0));
         for (;;) {

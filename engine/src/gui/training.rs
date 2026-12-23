@@ -1,10 +1,10 @@
-//! Embedded training controls: runs the Python trainer as a child process
+//! Embedded training controls: runs the native C++ trainer as a child process
 //! and exposes its live metrics to the app. No web dashboard needed.
 //!
-//! The controller spawns
-//! `python -m pawnstorm_trainer.orchestrator` from `<project_root>/trainer`,
-//! redirects its output to `<run_dir>/logs/app-trainer.log` and surfaces the
-//! dashboard files (`state.json`, `metrics.jsonl`) described in
+//! The controller spawns `ps-trainer.exe loop` from
+//! `<project_root>/trainer-cpp/build` with the project root as working
+//! directory, redirects its output to `<run_dir>/logs/app-trainer.log` and
+//! surfaces the dashboard files (`state.json`, `metrics.jsonl`) described in
 //! `docs/DATA_FORMAT.md`. Everything is std-only: the small JSON helpers below
 //! read single flat values from one line/object without pulling in serde.
 
@@ -28,22 +28,67 @@ const LOG_TAIL_LINES: usize = 40;
 const LOG_READ_BYTES: u64 = 32 * 1024;
 /// Bytes read from the end of `metrics.jsonl` (one line is a few hundred).
 const METRICS_READ_BYTES: u64 = 64 * 1024;
-/// Control actions understood by the orchestrator (`metrics.CONTROL_ACTIONS`).
+/// Control actions understood by the trainer's orchestrator.
 const CONTROL_ACTIONS: [&str; 4] = ["pause", "resume", "save", "stop"];
-/// Compute devices accepted by the orchestrator's `--device` flag.
+/// Compute devices accepted by the trainer's `--device` flag.
 pub const TRAINING_DEVICES: [&str; 3] = ["auto", "cpu", "cuda"];
+/// File name of the native trainer executable (built by `trainer-cpp/build.ps1`).
+const TRAINER_EXE: &str = "ps-trainer.exe";
 
 /// Canonical `--device` value for the trainer.
 ///
 /// Known device names are matched case-insensitively and surrounding
 /// whitespace is ignored; anything else (including an empty string) falls back
-/// to `auto`, which lets the trainer use CUDA when it is available.
+/// to `auto`, the trainer's default.
 pub fn device_arg(device: &str) -> &'static str {
     let device = device.trim();
     TRAINING_DEVICES
         .into_iter()
         .find(|known| known.eq_ignore_ascii_case(device))
         .unwrap_or("auto")
+}
+
+/// Path of the native trainer executable for a project root:
+/// `<project_root>/trainer-cpp/build/ps-trainer.exe`.
+pub fn trainer_program(project_root: &Path) -> PathBuf {
+    project_root
+        .join("trainer-cpp")
+        .join("build")
+        .join(TRAINER_EXE)
+}
+
+/// Full argv (program first) of the trainer's loop command:
+/// `ps-trainer loop --run-dir DIR --generations N [--games G] [--steps S] --device D`.
+///
+/// `device` is normalized by [`device_arg`]. Pure, so the exact command line
+/// can be unit-tested without building or starting the trainer.
+fn trainer_command(
+    program: &Path,
+    run_dir: &Path,
+    generations: u32,
+    games: Option<u32>,
+    steps: Option<u32>,
+    device: &str,
+) -> Vec<String> {
+    let mut argv = vec![
+        program.to_string_lossy().into_owned(),
+        "loop".to_owned(),
+        "--run-dir".to_owned(),
+        run_dir.to_string_lossy().into_owned(),
+        "--generations".to_owned(),
+        generations.to_string(),
+    ];
+    if let Some(games) = games {
+        argv.push("--games".to_owned());
+        argv.push(games.to_string());
+    }
+    if let Some(steps) = steps {
+        argv.push("--steps".to_owned());
+        argv.push(steps.to_string());
+    }
+    argv.push("--device".to_owned());
+    argv.push(device_arg(device).to_owned());
+    argv
 }
 
 /// A snapshot of the trainer's state and latest metrics.
@@ -90,11 +135,12 @@ impl TrainingController {
         }
     }
 
-    /// Starts `python -m pawnstorm_trainer.orchestrator` for `run_dir`.
+    /// Starts `ps-trainer.exe loop` for `run_dir`.
     ///
-    /// `device` selects where the trainer computes: `"auto"` (use CUDA when
-    /// available), `"cpu"` or `"cuda"`. It is passed on as `--device` after
-    /// normalization by [`device_arg`].
+    /// `device` selects where the trainer computes: `"auto"` (best available
+    /// device), `"cpu"` or `"cuda"`. It is passed on as `--device` after
+    /// normalization by [`device_arg`]; the C++ trainer is CPU-only and
+    /// rejects `cuda` itself.
     pub fn start(
         &mut self,
         project_root: &Path,
@@ -108,9 +154,17 @@ impl TrainingController {
             return Err("training is already running".to_owned());
         }
 
-        // The child runs in `trainer/`, so a relative run dir is anchored at
-        // the project root to keep both processes talking about the same
-        // directory.
+        let program = trainer_program(project_root);
+        if !program.is_file() {
+            return Err(format!(
+                "trainer not found at {}; build it with \
+                 `powershell -File trainer-cpp\\build.ps1`",
+                program.display()
+            ));
+        }
+
+        // A relative run dir is anchored at the project root so the GUI and
+        // the trainer talk about the same directory.
         let run_dir = if run_dir.is_absolute() {
             run_dir.to_path_buf()
         } else {
@@ -139,22 +193,10 @@ impl TrainingController {
             device
         );
 
-        let mut command = Command::new("python");
-        command
-            .arg("-m")
-            .arg("pawnstorm_trainer.orchestrator")
-            .arg("--run-dir")
-            .arg(&run_dir)
-            .arg("--generations")
-            .arg(generations.to_string());
-        if let Some(games) = games {
-            command.arg("--games").arg(games.to_string());
-        }
-        if let Some(steps) = steps {
-            command.arg("--steps").arg(steps.to_string());
-        }
-        command.arg("--device").arg(device);
-        command.current_dir(project_root.join("trainer"));
+        let argv = trainer_command(&program, &run_dir, generations, games, steps, device);
+        let mut command = Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        command.current_dir(project_root);
         command.stdin(Stdio::null());
         command.stdout(Stdio::from(log));
         command.stderr(Stdio::from(log_err));
@@ -167,9 +209,9 @@ impl TrainingController {
             command.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let child = command.spawn().map_err(|error| {
-            format!("cannot start the trainer ({error}); is Python installed and on PATH?")
-        })?;
+        let child = command
+            .spawn()
+            .map_err(|error| format!("cannot start {} ({error})", program.display()))?;
 
         *self.lock_child() = ChildSlot {
             child: Some(child),
@@ -305,8 +347,8 @@ impl TrainingController {
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs_f64())
             .unwrap_or(0.0);
-        // Same shape as `metrics.make_control`: every flag present, exactly
-        // one true, then the timestamp.
+        // Same shape the trainer's dashboard writes: every flag present,
+        // exactly one true, then the timestamp.
         let mut document = String::from("{");
         for name in CONTROL_ACTIONS {
             document.push_str(&format!("\"{name}\":{},", name == action));
@@ -565,6 +607,59 @@ mod tests {
         assert_eq!(device_arg(""), "auto");
         assert_eq!(device_arg("gpu"), "auto");
         assert_eq!(device_arg("tpu"), "auto");
+    }
+
+    #[test]
+    fn trainer_program_is_the_cpp_binary() {
+        let root = Path::new("C:/pawnstorm");
+        assert_eq!(
+            trainer_program(root),
+            root.join("trainer-cpp")
+                .join("build")
+                .join("ps-trainer.exe")
+        );
+    }
+
+    #[test]
+    fn trainer_command_builds_the_loop_argv() {
+        let program = Path::new("C:/pawnstorm/trainer-cpp/build/ps-trainer.exe");
+        let run = Path::new("C:/pawnstorm/runs/demo");
+        let argv = trainer_command(program, run, 5, None, None, "cpu");
+        assert_eq!(
+            argv,
+            [
+                "C:/pawnstorm/trainer-cpp/build/ps-trainer.exe",
+                "loop",
+                "--run-dir",
+                "C:/pawnstorm/runs/demo",
+                "--generations",
+                "5",
+                "--device",
+                "cpu",
+            ]
+            .map(str::to_owned)
+        );
+        // Optional limits are only passed when set.
+        assert!(!argv.contains(&"--games".to_owned()));
+        assert!(!argv.contains(&"--steps".to_owned()));
+    }
+
+    #[test]
+    fn trainer_command_passes_games_steps_and_normalizes_device() {
+        let program = Path::new("ps-trainer.exe");
+        let run = Path::new("run");
+        let argv = trainer_command(program, run, 3, Some(12), Some(40), " CUDA ");
+        for expected in ["--games", "12", "--steps", "40", "--device", "cuda"] {
+            assert!(
+                argv.contains(&expected.to_owned()),
+                "missing {expected:?} in {argv:?}"
+            );
+        }
+        // Unknown devices fall back to auto, exactly like device_arg.
+        let argv = trainer_command(program, run, 1, None, None, "tpu");
+        assert!(argv
+            .windows(2)
+            .any(|pair| pair[0] == "--device" && pair[1] == "auto"));
     }
 
     #[test]

@@ -35,9 +35,9 @@ From a terminal:
   pawnstorm.exe selfplay --help self-play data generation
   pawnstorm.exe arena --help    engine-vs-engine match
 
-Training (needs Python with numpy and torch):
-  cd trainer
-  python -m pawnstorm_trainer.orchestrator --run-dir ..\runs\default --generations 10
+Training (native C++ trainer, bundled as ps-trainer.exe):
+  ps-trainer.exe loop --run-dir runs\default --generations 10
+  ps-trainer.exe dashboard --run-dir runs\default   (then open http://127.0.0.1:8000)
 
 Docs are in the docs folder; training data formats in docs\DATA_FORMAT.md.
 "@

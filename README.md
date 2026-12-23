@@ -2,8 +2,8 @@
 
 An **original chess engine and self-play training system** built from
 scratch: bitboard move generation, alpha-beta search, an NNUE-style neural
-evaluation, a self-play data generator, a native C++ trainer (with the original
-PyTorch trainer kept as its reference), and a live training dashboard.
+evaluation, a self-play data generator, a native C++ trainer, and a live
+training dashboard.
 
 No existing chess engine is used as the engine, teacher, or training
 substitute - all the chess logic, evaluation and training data are our own.
@@ -32,13 +32,12 @@ The engine uses no pretrained chess weights.
   highlighted), engine info (depth/score/PV), move list, undo/hint/flip,
   depth slider and NNUE weight loading. Run the exe with no arguments (or
   `pawnstorm ui`) to open it; `run.cmd` does this on double-click.
-- **Trainer** (`trainer-cpp/`, C++20, CPU only): native rewrite of the training
-  system - hand-written tensors and autograd, replay buffer, AdamW, `.psw`
+- **Trainer** (`trainer-cpp/`, C++20, CPU only): the training system -
+  hand-written tensors and autograd, replay buffer, AdamW, `.psw`
   quantization/export, match-based evaluation and Elo gating, orchestration
   loop and dashboard server, with no external dependencies beyond the C++
-  standard library and Winsock2. The original PyTorch trainer (`trainer/`)
-  stays as the reference implementation and parity oracle.
-- **Dashboard** (`trainer/dashboard/`): live metrics, charts, and
+  standard library and Winsock2.
+- **Dashboard** (`dashboard/`): live metrics, charts, and
   pause/resume/save/stop controls, served by the trainer's dashboard server.
 
 ## Repository layout
@@ -53,17 +52,13 @@ pawnstorm/
 │   ├── src/data.rs          PSR1 training record format
 │   ├── src/selfplay.rs      multithreaded self-play generation
 │   └── src/uci.rs           UCI protocol
-├── trainer/                 Python trainer (reference implementation)
-│   ├── pawnstorm_trainer/   config, hardware, data, model, train, export,
-│   │                        evaluate, gating, orchestrator, dashboard server
-│   ├── dashboard/           HTML/CSS/JS dashboard
-│   └── tests/               unit tests
 ├── trainer-cpp/             native C++20 trainer (CPU only, no dependencies)
 │   ├── include/ps/          module headers (the contract)
 │   ├── src/                 one .cpp per module + main.cpp (CLI)
 │   └── tests/               unit/integration tests (one executable)
+├── dashboard/               HTML/CSS/JS training dashboard
 ├── docs/                    NNUE spec, data formats, benchmarks
-├── benchmarks/              benchmark harness + history
+├── benchmarks/              PowerShell benchmark harness + history
 ├── scripts/                 PowerShell build/bench/train/dashboard helpers
 └── openings.txt             opening lines for self-play
 ```
@@ -71,9 +66,9 @@ pawnstorm/
 ## Quick start
 
 Prerequisites: Rust (GNU toolchain on Windows, see `rust-toolchain.toml`),
-Python 3 with numpy and torch (for the Python trainer and parity fixtures),
 MSYS2 UCRT GCC for linking on Windows
-(`.cargo/config.toml` points at the linker wrapper).
+(`.cargo/config.toml` points at the linker wrapper). The C++ trainer needs
+MSYS2 UCRT64 GCC at `C:\msys64\ucrt64\bin\g++.exe`.
 
 ```powershell
 # Build the engine
@@ -99,17 +94,16 @@ cargo run --release -- selfplay --games 20 --depth 6 --workers 4 --out data/gen0
 # Head-to-head match between two weight files (Elo +/- error)
 cargo run --release -- arena --games 100 --depth 8 --a gen0.psw --b gen1.psw --openings openings.txt
 
-# NNUE integer evaluation of FENs on stdin (for parity/debugging)
+# NNUE integer evaluation of FENs on stdin (for debugging)
 "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" | cargo run --release -- evalnnue gen0.psw
 
-# Full training loop (self-play -> train -> export -> evaluate -> gate), CPU by default
-cd trainer
-python -m pawnstorm_trainer.config --detect            # hardware + recommended settings
-python -m pawnstorm_trainer.orchestrator --run-dir ..\runs\default --generations 3 --steps 200
-python -m pawnstorm_trainer.dashboard_server --run-dir ..\runs\default --port 8000
+# Full training loop (self-play -> train -> export -> evaluate -> gate),
+# after building the C++ trainer below
+trainer-cpp\build\ps-trainer.exe loop --run-dir runs\default --generations 3
+trainer-cpp\build\ps-trainer.exe dashboard --run-dir runs\default --port 8000
 ```
 
-The C++ trainer is built separately (CPU only, no PyTorch):
+The C++ trainer is built separately (CPU only):
 
 ```powershell
 # build + run its test suite
@@ -122,52 +116,25 @@ powershell -ExecutionPolicy Bypass -File trainer-cpp\build.ps1 -Release
 trainer-cpp\build\ps-trainer.exe --help
 ```
 
-See [CPU or GPU training](#cpu-or-gpu-training) below for device selection
-and the measured CPU-vs-CUDA speedups.
+## Training on this machine
 
-## CPU or GPU training
+The C++ trainer is **CPU-only**: it is built without CUDA because the CUDA
+toolkit is not installed on this machine. The Rust engine is CPU-only too
+(search, self-play and NNUE inference).
 
-The Python trainer runs on the CPU or on an NVIDIA GPU through CUDA:
-
-```powershell
-# from trainer/ (the pawnstorm_trainer package lives there)
-# one training run - auto uses CUDA when available, cpu/cuda force a device
-python -m pawnstorm_trainer.train --device auto --steps 200 --out-dir runs\train
-python -m pawnstorm_trainer.train --device cuda --amp --batch-size 1024
-
-# full loop (self-play -> train -> export -> gate), optionally with AMP
-python -m pawnstorm_trainer.orchestrator --run-dir ..\runs\default --generations 3 --device cuda --amp
-
-# dashboard for a run
-python -m pawnstorm_trainer.dashboard_server --run-dir ..\runs\default --port 8000
-```
-
-`--device` accepts `auto` (CUDA when `torch.cuda.is_available()`, else the
-CPU), `cpu`, `cuda` (alias `gpu`); an explicit CUDA request that cannot be
-honoured warns and falls back to the CPU. `--amp` enables mixed precision
-(autocast + GradScaler) on CUDA only and is ignored on the CPU. The
-orchestrator takes the same `--device`/`--amp` flags (the device choice
-affects training only - self-play and evaluation keep running the Rust
-engine on the CPU), and the GUI Train tab has an Auto / CPU / GPU (CUDA)
-selector.
-
-Where GPU training is supported:
-
-| component | device | notes |
+| component | compute | notes |
 |---|---|---|
-| Python trainer (`trainer/`, PyTorch) | CPU or CUDA | `--device`, `--amp`; CUDA 12.8 via torch 2.11 |
-| C++ trainer (`trainer-cpp/`) | CPU only | no CUDA code path - the CUDA toolkit is not installed |
+| C++ trainer (`trainer-cpp/`) | CPU only | no CUDA code path - a GPU build would require the CUDA toolkit |
 | Rust engine (`engine/`) | CPU only | search, self-play and NNUE inference |
 
-Measured on this machine (RTX 3060): CUDA trains 4.2x faster than the CPU at
-batch 64, 6.7x at batch 256 and 11.2x at batch 1024 (median samples/s, AMP
-off; AMP is within the spread at these sizes). The full table and caveats
-are in `docs/BENCHMARKS.md`.
+`ps-trainer train` and `ps-trainer loop` accept `--device auto|cpu|cuda|gpu`:
+`auto` and `cpu` run on the CPU (`auto` prints a note that there is no CUDA
+build), while `cuda`/`gpu` print an actionable error and exit 2.
 
 ## C++ trainer
 
-`trainer-cpp/` is the native C++20 rewrite of the training system: CPU only,
-no PyTorch, and no external dependencies beyond the C++ standard library and
+`trainer-cpp/` is the native C++20 implementation of the training system: CPU
+only, with no external dependencies beyond the C++ standard library and
 Winsock2 for the dashboard. It contains the PSR1/HalfKA2 data pipeline, the
 float NNUE and a hand-written tensor/autograd stack, AdamW, `.psw`
 quantization/export, Elo gating, the orchestrator loop and an HTTP dashboard
@@ -187,8 +154,7 @@ trainer-cpp\build\ps-trainer.exe dashboard --run-dir runs\cpp --port 8000
 
 The loop is also the `ps::Orchestrator` library API, exercised end-to-end by
 the C++ test suite against the Rust engine. See `trainer-cpp/README.md` and
-`docs/CPP_TRAINER.md` for details. The Python trainer in `trainer/` stays as
-the reference implementation.
+`docs/CPP_TRAINER.md` for details.
 
 ## Design notes
 
@@ -203,26 +169,26 @@ the reference implementation.
   strength.
 - **Quantized integer inference** (i16/i32) keeps evaluation branch-light and
   SIMD-friendly; the exact integer contract is in `docs/NNUE_SPEC.md` so the
-  Rust, Python and C++ sides stay in lock-step.
+  Rust and C++ sides stay in lock-step.
 - **Zero-dependency Rust** keeps builds reproducible and fast, and every
   data structure (magic tables, zobrist keys, TT) is generated or owned by
   our own code.
-- **CPU-first training**: the target machine has an RTX 3060, so the trainer
-  supports CUDA/AMP, but defaults to CPU and can be configured for the GPU.
+- **CPU training**: the C++ trainer runs on the CPU and is built without
+  CUDA (the CUDA toolkit is not installed); the Rust engine is CPU-only too.
+  A GPU build of the trainer would require the CUDA toolkit.
 
 ## Testing
 
-- `cargo test` - perft correctness, board invariants, NNUE accumulator
-  consistency, record format round-trips, search mate tests.
-- `python -m unittest discover -s trainer/tests` - data pipeline, model,
-  export parity, hardware detection.
+- `cargo test` - the Rust suite (237 tests): perft correctness, board
+  invariants, NNUE accumulator consistency, record format round-trips, search
+  mate tests.
 - `powershell -ExecutionPolicy Bypass -File trainer-cpp\build.ps1 -Test` -
-  C++ trainer: every module (tensor/autograd, data, `.psw`, model, losses,
-  optimizer, training, JSON, metrics, gating, HTTP, CLI, orchestrator), a tiny
-  end-to-end generation against the engine, and the Python parity fixture when
-  it has been generated.
+  the C++ trainer suite (155 tests, 222,956 checks): every module
+  (tensor/autograd, data, `.psw`, model, losses, optimizer, training, JSON,
+  metrics, gating, HTTP, CLI, orchestrator) plus a tiny end-to-end generation
+  against the engine.
 
 ## Benchmarking
 
 See `docs/BENCHMARKS.md`. Results are appended to
-`benchmarks/history.jsonl` by `python benchmarks/run_bench.py`.
+`benchmarks/history.jsonl` by `benchmarks\run_bench.ps1`.

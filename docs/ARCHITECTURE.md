@@ -57,11 +57,10 @@ Architecture (full contract in `docs/NNUE_SPEC.md`):
 
 **Why NNUE and not a full policy/value CNN?** At a leaf, NNUE costs a few
 hundred arithmetic operations; a large policy/value network costs millions
-and would be evaluated at every node. On a CPU with one RTX 3060 (training
-only), maximizing games/second and positions/second favors the cheap
-incremental evaluator, while the small policy head captures move
-preferences at negligible cost. This is the best strength-per-training-hour
-balance for the target hardware.
+and would be evaluated at every node. On a CPU-only build, maximizing
+games/second and positions/second favors the cheap incremental evaluator,
+while the small policy head captures move preferences at negligible cost.
+This is the best strength-per-training-hour balance for the target hardware.
 
 ## 3. Self-play data generation
 
@@ -79,11 +78,10 @@ balance for the target hardware.
 The result is back-filled into every record from the side-to-move
 perspective, so one game yields both positive and negative targets.
 
-## 4. Training system (native C++ trainer, Python reference)
+## 4. Training system (native C++ trainer)
 
-The training system has a native C++20 implementation (`trainer-cpp/`) next
-to the Rust engine; the original Python + PyTorch trainer (`trainer/`) stays
-in the tree as the reference implementation and parity oracle.
+The training system is the native C++20 trainer in `trainer-cpp/`, next to the
+Rust engine.
 
 **Why C++ and no external dependencies.** Training runs on the CPU, and the
 data pipeline plus the tensor math are the whole cost. The network is small
@@ -123,27 +121,20 @@ batch, runs forward, both losses, backward, clipping and AdamW; the trained
 candidate then plays the current best through the engine's arena, and the
 gate promotes it in `state.json` when the lower Elo bound clears the
 threshold. The dashboard reads the same run files over HTTP. The
-run-directory layout and file schemas are shared with the Python trainer
-(`docs/DATA_FORMAT.md` section 3).
+run-directory layout and file schemas are documented in
+`docs/DATA_FORMAT.md` section 3.
 
-**Parity.** The C++ tests pin numbers generated from the Python/PyTorch
-trainer: losses (1e-5), AdamW against `torch.optim.AdamW`, gating (1e-9),
-PSR1/HalfKA2 data and the `.psw` roundtrip. `tests/test_parity.cpp` goes
-further: `dump_for_cpp.py` exports a deterministic Python fixture (records,
-features, seeded model weights, forward outputs, losses and one AdamW step)
-and the C++ trainer must reproduce it within fixed tolerances. The export
-quantizer is currently a simplified port of Python `export.quantize()`
-without the `fit_scales()` least-squares refinement. Details and the current
-gaps: `docs/CPP_TRAINER.md`.
-
-**Python reference.** `trainer/pawnstorm_trainer/` keeps the original
-pipeline: memory-mapped replay with an LRU shard cache, the PyTorch model
-mirror, AdamW training with AMP on CUDA (off by default), quantization with
-`fit_scales`, arena evaluation and Elo gating, the orchestrator and the
-stdlib dashboard server.
+**Parity.** While the Python reference trainer existed, parity was verified
+against it (data, model, losses, optimizer and gating). The Python trainer has
+since been removed, but the C++ tests keep the hardcoded PyTorch-derived
+reference values: losses (1e-5), AdamW against `torch.optim.AdamW`, gating
+(1e-9), PSR1/HalfKA2 data and the `.psw` roundtrip. The export quantizer is a
+simplified port of the former Python `export.quantize()` without the
+`fit_scales()` least-squares refinement. Details and the current gaps:
+`docs/CPP_TRAINER.md`.
 
 ## 5. Performance methodology
 
-Everything is measured by `benchmarks/run_bench.py` and appended to
+Everything is measured by `benchmarks/run_bench.ps1` and appended to
 `benchmarks/history.jsonl`; see `docs/BENCHMARKS.md`. No number in this
 project is estimated by hand.

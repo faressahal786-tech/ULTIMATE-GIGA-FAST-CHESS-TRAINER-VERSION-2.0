@@ -1,6 +1,6 @@
 # Pawnstorm data formats
 
-Contracts shared by the Rust engine, the Python trainer and the dashboard.
+Contracts shared by the Rust engine, the C++ trainer and the dashboard.
 The authoritative writer/reader for records is `engine/src/data.rs`.
 
 ## 1. Self-play record files (`PSR1`)
@@ -77,12 +77,13 @@ Written by the dashboard, consumed and reset by the orchestrator:
 
 ## 4. Checkpoints and generations
 
-- `runs/<run>/models/gen<NNN>.pt` - PyTorch checkpoint (weights + optimizer +
-  metadata).
+- `runs/<run>/models/gen<NNN>.ckpt` - float checkpoint (PSCK: weights +
+  optimizer + metadata), internal to the C++ trainer.
 - `runs/<run>/models/gen<NNN>.psw` - exported engine weights.
 - `runs/<run>/models/gen<NNN>.json` - training stats, eval results, Elo.
 - `runs/<run>/selfplay/gen<NNN>/*.bin` - games used to train generation NNN.
-- `runs/<run>/benchmarks.jsonl` - benchmark history (see docs/BENCHMARKS.md).
+- `runs/<run>/replay/*.bin` - aggregated replay shards (`genNNN-` prefixed).
+- `runs/<run>/train/gen<NNN>/` - per-generation training logs.
 - The *current best* generation is tracked in `state.json` (`best_gen`).
 
 ## 5. Match results (`matches.jsonl`)

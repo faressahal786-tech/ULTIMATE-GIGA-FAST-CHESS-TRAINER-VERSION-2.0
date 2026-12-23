@@ -221,8 +221,8 @@ inline bool read_double(const ParsedArgs& args, const char* name, double& target
 // -- device selection ----------------------------------------------------------
 // The C++ trainer is built without CUDA, so the CPU is the only device: 'cpu'
 // and 'auto' both run on the CPU ('auto' means "pick the best available
-// device", and there is no GPU backend), while 'cuda'/'gpu' are rejected with
-// a pointer to the Python trainer, which does support CUDA.
+// device", and there is no GPU backend), while 'cuda'/'gpu' are rejected:
+// a CUDA build would require the CUDA toolkit.
 
 enum class Device { cpu, cuda };
 
@@ -244,11 +244,9 @@ inline bool parse_device(const std::string& text, DeviceChoice& out,
     }
     if (text == "cuda" || text == "gpu") {
         out.device = Device::cuda;
-        error =
-            "--device " + text +
-            ": the C++ trainer is CPU-only (built without CUDA). Use the Python "
-            "trainer for GPU training: python -m pawnstorm_trainer.train "
-            "--device cuda (a CUDA build would require the CUDA toolkit)";
+        error = "--device " + text +
+                ": the C++ trainer is CPU-only (built without CUDA); a CUDA "
+                "build would require the CUDA toolkit";
         return false;
     }
     error = "invalid --device '" + text + "' (expected auto, cpu, cuda or gpu)";
@@ -290,7 +288,9 @@ struct LoopArgs {
     int generations = 1;
     std::string config;
     bool dashboard = false;
-    std::optional<int> port;  // unset: keep the config / default port
+    std::optional<int> port;   // unset: keep the config / default port
+    std::optional<int> games;  // --games: self-play games per generation
+    std::optional<int> steps;  // --steps: training steps per generation
     DeviceChoice device;      // --device; cuda/gpu are rejected
     bool help = false;
 };
@@ -306,6 +306,8 @@ inline bool parse_loop(const std::vector<std::string>& args, LoopArgs& out,
                      {"--config", true},
                      {"--dashboard", false},
                      {"--port", true},
+                     {"--games", true},
+                     {"--steps", true},
                      {"--device", true}},
                     parsed, error)) {
         return false;
@@ -316,7 +318,7 @@ inline bool parse_loop(const std::vector<std::string>& args, LoopArgs& out,
     }
     const std::string usage =
         "loop --run-dir DIR --generations N [--config FILE] [--dashboard] "
-        "[--port P] [--device auto|cpu|cuda|gpu]";
+        "[--port P] [--games N] [--steps N] [--device auto|cpu|cuda|gpu]";
     if (!require(parsed, "--run-dir", usage, error) ||
         !require(parsed, "--generations", usage, error)) {
         return false;
@@ -341,6 +343,28 @@ inline bool parse_loop(const std::vector<std::string>& args, LoopArgs& out,
             return false;
         }
         out.port = port;
+    }
+    int games = 0;
+    if (!detail::read_int(parsed, "--games", games, error)) {
+        return false;
+    }
+    if (has(parsed, "--games")) {
+        if (games < 0) {
+            error = "--games must not be negative";
+            return false;
+        }
+        out.games = games;
+    }
+    int steps = 0;
+    if (!detail::read_int(parsed, "--steps", steps, error)) {
+        return false;
+    }
+    if (has(parsed, "--steps")) {
+        if (steps < 0) {
+            error = "--steps must not be negative";
+            return false;
+        }
+        out.steps = steps;
     }
     if (!parse_device(get(parsed, "--device", "cpu"), out.device, error)) {
         return false;
@@ -738,9 +762,8 @@ inline bool parse_psw(const std::vector<std::string>& args, PswArgs& out,
 }
 
 // -- config files --------------------------------------------------------------
-// Flat JSON documents on the model of the Python TrainerConfig: known keys
-// override the struct, unknown keys (device, data_dir, ...) are ignored so one
-// config file works for both trainers.
+// Flat JSON documents: known keys override the struct, unknown keys (device,
+// data_dir, ...) are ignored.
 
 inline void apply_run_config(const JsonObject& object, RunConfig& config)
 {
