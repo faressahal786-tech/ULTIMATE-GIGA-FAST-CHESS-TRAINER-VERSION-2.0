@@ -40,17 +40,17 @@
 namespace {
 
 constexpr const char* kProgram = "ps-trainer";
-constexpr const char* kVersion = "0.30.0";
+constexpr const char* kVersion = "0.35.0";
 
 // -- usage text ----------------------------------------------------------------
 
 constexpr const char* kUsageInit = "ps-trainer init --run-dir DIR [--config FILE]";
 constexpr const char* kUsageLoop =
     "ps-trainer loop --run-dir DIR --generations N [--config FILE] "
-    "[--dashboard] [--port P]";
+    "[--dashboard] [--port P] [--device auto|cpu|cuda|gpu]";
 constexpr const char* kUsageTrain =
     "ps-trainer train --data DIR --out-dir DIR --steps N [--batch N] [--lr X] "
-    "[--device cpu]";
+    "[--device auto|cpu|cuda|gpu]";
 constexpr const char* kUsageSelfplay =
     "ps-trainer selfplay --out FILE --games N --depth D [--workers W] "
     "[--hash MB] [--weights F] [--openings F]";
@@ -110,6 +110,8 @@ constexpr const char* kHelpLoop =
     "  --config FILE     flat JSON config with RunConfig overrides\n"
     "  --dashboard       serve the web dashboard during the run\n"
     "  --port P          dashboard port (default 8000)\n"
+    "  --device D        auto, cpu, cuda or gpu (this trainer is CPU-only:\n"
+    "                    cuda/gpu are rejected; use the Python trainer for GPU)\n"
     "  -h, --help        show this help\n";
 
 constexpr const char* kHelpTrain =
@@ -125,7 +127,8 @@ constexpr const char* kHelpTrain =
     "  --steps N       training steps (required)\n"
     "  --batch N       batch size (default 256)\n"
     "  --lr X          learning rate (default 0.001)\n"
-    "  --device cpu    compute device; only 'cpu' is supported\n"
+    "  --device D      auto, cpu, cuda or gpu (this trainer is CPU-only:\n"
+    "                  cuda/gpu are rejected; use the Python trainer for GPU)\n"
     "  --seed N        random seed (default 0)\n"
     "  --config FILE   flat JSON config with TrainConfig overrides\n"
     "  -h, --help      show this help\n";
@@ -452,6 +455,11 @@ int run_loop(const std::vector<std::string>& args)
     if (options.help) {
         return print_help(kHelpLoop);
     }
+    if (options.device.auto_selected) {
+        std::printf(
+            "note: --device auto: the C++ trainer has no CUDA build, running on CPU\n");
+        std::fflush(stdout);
+    }
 
     ps::RunConfig config;
     config.run_dir = options.run_dir;
@@ -505,9 +513,10 @@ int run_train(const std::vector<std::string>& args)
     if (options.help) {
         return print_help(kHelpTrain);
     }
-    if (options.device != "cpu") {
-        return usage_error(kUsageTrain, "--device '" + options.device +
-                                             "' is not supported: this trainer is CPU only");
+    if (options.device.auto_selected) {
+        std::printf(
+            "note: --device auto: the C++ trainer has no CUDA build, running on CPU\n");
+        std::fflush(stdout);
     }
     if (!ps::dir_exists(options.data)) {
         std::fprintf(stderr, "%s: data directory not found: %s\n", kProgram,

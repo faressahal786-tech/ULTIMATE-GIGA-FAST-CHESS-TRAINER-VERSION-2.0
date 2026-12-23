@@ -9,9 +9,11 @@ The CLI runs a short CPU smoke train::
 
     python -m pawnstorm_trainer.train --out-dir runs/smoke --steps 20 --device cpu
 
-It uses ``pawnstorm_trainer.data.ReplayBuffer`` when that module exists
-(another module owns it); otherwise it warns and falls back to synthetic
-random batches.
+``--device`` accepts ``auto`` (CUDA when available), ``cpu``, ``cuda`` and
+``gpu`` (an alias for ``cuda``); on CUDA, ``--amp`` enables autocast +
+GradScaler.  It uses ``pawnstorm_trainer.data.ReplayBuffer`` when that
+module exists (another module owns it); otherwise it warns and falls back
+to synthetic random batches.
 """
 
 from __future__ import annotations
@@ -30,11 +32,13 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from .config import resolve_device
 from .model import PawnstormNet, masked_policy_logits
 from .spec import FEATURES, POLICY_OUT
 
 __all__ = [
     "TrainConfig",
+    "amp_enabled",
     "load_checkpoint",
     "save_checkpoint",
     "synthetic_batches",
@@ -85,6 +89,15 @@ def configure_cpu_threads(num_threads: int = 0) -> int:
 
 def _configure_cpu_threads(cfg: TrainConfig) -> int:
     return configure_cpu_threads(cfg.num_threads)
+
+
+def amp_enabled(cfg: TrainConfig, device: torch.device | str) -> bool:
+    """True when mixed precision applies: requested and running on CUDA.
+
+    ``torch.autocast`` + ``GradScaler`` are CUDA-only here, so an ``--amp``
+    request on the CPU is ignored (with a warning from :func:`train`).
+    """
+    return bool(cfg.amp) and torch.device(device).type == "cuda"
 
 
 # ---------------------------------------------------------------------------
@@ -175,14 +188,20 @@ def _as_batch(batch, device: torch.device):
             "batch is missing one of features/counts/value/policy"
         )
 
-    features = torch.as_tensor(features, dtype=torch.long, device=device)
-    counts = torch.as_tensor(counts, dtype=torch.long, device=device)
-    value = torch.as_tensor(value, dtype=torch.float32, device=device).reshape(-1)
-    policy = torch.as_tensor(policy, device=device)
+    # Build on the host first, then move: ``non_blocking=True`` lets the
+    # copy overlap with compute when the source is pinned memory.
+    features = torch.as_tensor(features, dtype=torch.long).to(device, non_blocking=True)
+    counts = torch.as_tensor(counts, dtype=torch.long).to(device, non_blocking=True)
+    value = (
+        torch.as_tensor(value, dtype=torch.float32)
+        .to(device, non_blocking=True)
+        .reshape(-1)
+    )
+    policy = torch.as_tensor(policy).to(device, non_blocking=True)
     legal = (
         None
         if legal is None
-        else torch.as_tensor(legal, dtype=torch.bool, device=device)
+        else torch.as_tensor(legal, dtype=torch.bool).to(device, non_blocking=True)
     )
 
     if policy.dim() == 1:
@@ -275,13 +294,15 @@ def train(
     ``cfg.save_every`` steps, at the end, and on ``KeyboardInterrupt``.
     """
     torch.manual_seed(cfg.seed)
-    device = torch.device(cfg.device)
+    # auto/cuda/gpu resolve against availability; a cuda request that cannot
+    # be honoured warns and falls back to the CPU.
+    device = torch.device(resolve_device(cfg.device))
     if device.type != "cpu" and not torch.cuda.is_available():
         raise RuntimeError(f"device {cfg.device!r} is not available")
     if device.type == "cpu":
         _configure_cpu_threads(cfg)
 
-    model.to(device)
+    model.to(device, non_blocking=True)
     model.train()
     optimizer = _make_optimizer(model, cfg)
 
@@ -289,7 +310,7 @@ def train(
     out_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = out_dir / "metrics.jsonl"
 
-    use_amp = bool(cfg.amp) and device.type == "cuda"
+    use_amp = amp_enabled(cfg, device)
     if cfg.amp and not use_amp:
         warnings.warn("amp requested but only supported on CUDA; running in fp32")
     scaler = torch.amp.GradScaler("cuda") if use_amp else None
@@ -310,6 +331,8 @@ def train(
             "value_loss": float(value_loss_),
             "policy_loss": float(policy_loss_),
             "lr": float(cfg.lr),
+            "device": device.type,
+            "amp": use_amp,
         }
 
     def emit(record: dict) -> None:
@@ -494,7 +517,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--weight-decay", type=float, default=1e-5)
     parser.add_argument("--policy-weight", type=float, default=1.0)
     parser.add_argument("--grad-clip", type=float, default=5.0)
-    parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
+    parser.add_argument(
+        "--device",
+        default="cpu",
+        choices=["auto", "cpu", "cuda", "gpu"],
+        help="compute device: auto picks CUDA when available (default: cpu)",
+    )
     parser.add_argument("--amp", action="store_true", help="mixed precision (CUDA only)")
     parser.add_argument("--save-every", type=int, default=50)
     parser.add_argument("--log-every", type=int, default=10)
@@ -507,9 +535,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--data", help="optional self-play data path for a ReplayBuffer")
     args = parser.parse_args(argv)
-
-    if args.device == "cuda" and not torch.cuda.is_available():
-        parser.error("CUDA is not available on this machine; use --device cpu")
 
     cfg = TrainConfig(
         steps=args.steps,

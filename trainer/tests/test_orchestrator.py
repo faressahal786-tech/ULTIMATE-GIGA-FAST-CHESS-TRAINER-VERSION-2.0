@@ -14,10 +14,15 @@ import json
 import tempfile
 import time
 import unittest
+import warnings
 from pathlib import Path
+from unittest import mock
+
+import torch
+from torch import nn
 
 from pawnstorm_trainer import metrics, orchestrator, selfplay
-from pawnstorm_trainer.config import TrainerConfig
+from pawnstorm_trainer.config import TrainerConfig, normalize_device, resolve_device
 
 
 def engine_available() -> bool:
@@ -138,6 +143,177 @@ class TestOrchestratorSmoke(unittest.TestCase):
             model_json = json.loads((models / "gen001.json").read_text())
             self.assertIsNotNone(model_json.get("eval"))
             self.assertIn("fit", model_json)
+
+
+class DeviceResolutionTests(unittest.TestCase):
+    """``resolve_device`` with CUDA availability monkeypatched both ways."""
+
+    def _resolve(self, device, available, **kwargs):
+        with mock.patch("torch.cuda.is_available", return_value=available):
+            return resolve_device(device, **kwargs)
+
+    def test_auto_picks_cuda_when_available(self):
+        self.assertEqual(self._resolve("auto", True), "cuda")
+        self.assertEqual(self._resolve("auto", False), "cpu")
+
+    def test_cpu_is_always_cpu(self):
+        for available in (True, False):
+            self.assertEqual(self._resolve("cpu", available), "cpu")
+
+    def test_cuda_and_gpu_alias(self):
+        for device in ("cuda", "gpu", "GPU"):
+            self.assertEqual(self._resolve(device, True), "cuda")
+        self.assertEqual(self._resolve("cuda:1", True), "cuda:1")
+
+    def test_explicit_cuda_falls_back_with_warning(self):
+        for device in ("cuda", "gpu"):
+            with mock.patch("torch.cuda.is_available", return_value=False):
+                with self.assertWarns(UserWarning):
+                    self.assertEqual(resolve_device(device), "cpu")
+
+    def test_auto_falls_back_silently(self):
+        with mock.patch("torch.cuda.is_available", return_value=False):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                self.assertEqual(resolve_device("auto"), "cpu")
+        self.assertEqual([w for w in caught if issubclass(w.category, UserWarning)], [])
+
+    def test_unknown_device_rejected(self):
+        for available in (True, False):
+            with mock.patch("torch.cuda.is_available", return_value=available):
+                with self.assertRaises(ValueError):
+                    resolve_device("tpu")
+
+    def test_normalize_device(self):
+        self.assertEqual(normalize_device(None), "auto")
+        self.assertEqual(normalize_device("GPU"), "cuda")
+        self.assertEqual(normalize_device(" cpu "), "cpu")
+        self.assertEqual(normalize_device("cuda:0"), "cuda:0")
+
+
+class DeviceConfigTests(unittest.TestCase):
+    """The device choice survives JSON and legacy ``use_gpu`` configs."""
+
+    def test_json_roundtrip_of_device_choice(self):
+        for choice in ("auto", "cpu", "cuda", "gpu"):
+            cfg = TrainerConfig(device=choice, use_gpu=True)
+            restored = TrainerConfig.from_json(cfg.to_json())
+            self.assertEqual(restored, cfg)
+            self.assertEqual(restored.device, cfg.device)
+            self.assertEqual(restored.use_gpu, cfg.use_gpu)
+
+    def test_default_config_roundtrip(self):
+        cfg = TrainerConfig()
+        self.assertEqual(TrainerConfig.from_json(cfg.to_json()), cfg)
+
+    def test_legacy_use_gpu_json_still_works(self):
+        self.assertEqual(
+            TrainerConfig.from_json({"device": "cpu", "use_gpu": True}).device, "cuda"
+        )
+        self.assertEqual(
+            TrainerConfig.from_json({"device": "cuda", "use_gpu": False}).device, "cpu"
+        )
+
+    def test_device_is_authoritative_without_legacy_flag(self):
+        with mock.patch("torch.cuda.is_available", return_value=True):
+            self.assertEqual(TrainerConfig(device="auto").resolved_device, "cuda")
+            self.assertEqual(TrainerConfig(device="gpu").resolved_device, "cuda")
+        with mock.patch("torch.cuda.is_available", return_value=False):
+            self.assertEqual(TrainerConfig(device="auto").resolved_device, "cpu")
+            with self.assertWarns(UserWarning):
+                self.assertEqual(TrainerConfig(device="cuda").resolved_device, "cpu")
+
+    def test_set_device_keeps_legacy_flag_in_sync(self):
+        cfg = TrainerConfig()
+        self.assertEqual(cfg.set_device("gpu"), "cuda")
+        self.assertTrue(cfg.use_gpu)
+        self.assertEqual(cfg.set_device("cpu"), "cpu")
+        self.assertFalse(cfg.use_gpu)
+        with self.assertRaises(ValueError):
+            cfg.set_device("tpu")
+
+
+class OrchestratorDeviceCliTests(unittest.TestCase):
+    def test_parser_accepts_every_device_choice(self):
+        parser = orchestrator.build_parser()
+        for choice in ("auto", "cpu", "cuda", "gpu"):
+            self.assertEqual(parser.parse_args(["--device", choice]).device, choice)
+
+    def test_parser_rejects_garbage_device(self):
+        parser = orchestrator.build_parser()
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--device", "tpu"])
+
+    def test_configure_device_applies_cli_choice(self):
+        cfg = TrainerConfig()
+        with mock.patch("torch.cuda.is_available", return_value=False):
+            self.assertEqual(orchestrator._configure_device(cfg, "auto"), "cpu")
+        self.assertEqual(cfg.device, "auto")
+        with mock.patch("torch.cuda.is_available", return_value=True):
+            self.assertEqual(orchestrator._configure_device(cfg, "gpu"), "cuda")
+        self.assertEqual(cfg.device, "cuda")
+        # No CLI choice: the config's own (CPU-safe) default is kept.
+        self.assertEqual(orchestrator._configure_device(TrainerConfig(), None), "cpu")
+
+
+class OrchestratorStateDeviceTests(unittest.TestCase):
+    """state.json records the resolved device, not the raw choice."""
+
+    def _bootstrap(self, cfg: TrainerConfig, tmp: str) -> dict:
+        run_dir = Path(tmp) / "run"
+        orch = orchestrator.Orchestrator(cfg, run_dir)
+        with mock.patch.object(orchestrator, "save_checkpoint"), \
+                mock.patch.object(
+                    orchestrator.Orchestrator,
+                    "export_model",
+                    return_value={"file_size": 0},
+                ):
+            orch.bootstrap()
+        return metrics.read_state(run_dir)
+
+    def test_bootstrap_records_cpu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._bootstrap(TrainerConfig(), tmp)
+        self.assertEqual(state["device"], "cpu")
+
+    def test_bootstrap_records_auto_as_cuda_when_available(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("torch.cuda.is_available", return_value=True):
+                state = self._bootstrap(TrainerConfig(device="auto"), tmp)
+        self.assertEqual(state["device"], "cuda")
+
+    def test_train_generation_passes_resolved_device_and_amp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = TrainerConfig(device="auto", amp=True)
+            orch = orchestrator.Orchestrator(cfg, Path(tmp) / "run")
+            orch.ensure_dirs()
+            captured = {}
+
+            class FakeBuffer:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def __len__(self):
+                    return 4
+
+                def sample_batch(self, size, rng):
+                    return {}
+
+            def fake_train(model, batches, train_cfg, on_metrics=None):
+                next(iter(batches))  # the batch generator must be consumable
+                captured["cfg"] = train_cfg
+                return {"step": 1, "loss": 0.0, "device": "cuda"}
+
+            with mock.patch.object(orchestrator, "ReplayBuffer", FakeBuffer), \
+                    mock.patch.object(orchestrator, "train", fake_train), \
+                    mock.patch.object(
+                        orchestrator.Orchestrator, "load_model", return_value=nn.Linear(1, 1)
+                    ), \
+                    mock.patch("torch.cuda.is_available", return_value=True):
+                orch.train_generation(1, 0)
+
+            self.assertEqual(captured["cfg"].device, "cuda")
+            self.assertTrue(captured["cfg"].amp)
 
 
 if __name__ == "__main__":

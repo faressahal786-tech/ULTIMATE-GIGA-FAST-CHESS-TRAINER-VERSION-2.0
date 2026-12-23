@@ -30,6 +30,21 @@ const LOG_READ_BYTES: u64 = 32 * 1024;
 const METRICS_READ_BYTES: u64 = 64 * 1024;
 /// Control actions understood by the orchestrator (`metrics.CONTROL_ACTIONS`).
 const CONTROL_ACTIONS: [&str; 4] = ["pause", "resume", "save", "stop"];
+/// Compute devices accepted by the orchestrator's `--device` flag.
+pub const TRAINING_DEVICES: [&str; 3] = ["auto", "cpu", "cuda"];
+
+/// Canonical `--device` value for the trainer.
+///
+/// Known device names are matched case-insensitively and surrounding
+/// whitespace is ignored; anything else (including an empty string) falls back
+/// to `auto`, which lets the trainer use CUDA when it is available.
+pub fn device_arg(device: &str) -> &'static str {
+    let device = device.trim();
+    TRAINING_DEVICES
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(device))
+        .unwrap_or("auto")
+}
 
 /// A snapshot of the trainer's state and latest metrics.
 #[derive(Clone, Debug, Default)]
@@ -76,6 +91,10 @@ impl TrainingController {
     }
 
     /// Starts `python -m pawnstorm_trainer.orchestrator` for `run_dir`.
+    ///
+    /// `device` selects where the trainer computes: `"auto"` (use CUDA when
+    /// available), `"cpu"` or `"cuda"`. It is passed on as `--device` after
+    /// normalization by [`device_arg`].
     pub fn start(
         &mut self,
         project_root: &Path,
@@ -83,6 +102,7 @@ impl TrainingController {
         generations: u32,
         games: Option<u32>,
         steps: Option<u32>,
+        device: &str,
     ) -> Result<(), String> {
         if self.is_running() {
             return Err("training is already running".to_owned());
@@ -98,6 +118,7 @@ impl TrainingController {
         };
         self.run_dir = Some(run_dir.clone());
 
+        let device = device_arg(device);
         let logs = run_dir.join("logs");
         std::fs::create_dir_all(&logs)
             .map_err(|error| format!("cannot create {}: {error}", logs.display()))?;
@@ -112,9 +133,10 @@ impl TrainingController {
             .map_err(|error| format!("cannot open {}: {error}", log_path.display()))?;
         let _ = writeln!(
             log,
-            "=== starting trainer for {} ({} generation(s)) ===",
+            "=== starting trainer for {} ({} generation(s), device {}) ===",
             run_dir.display(),
-            generations
+            generations,
+            device
         );
 
         let mut command = Command::new("python");
@@ -131,7 +153,7 @@ impl TrainingController {
         if let Some(steps) = steps {
             command.arg("--steps").arg(steps.to_string());
         }
-        command.arg("--device").arg("cpu");
+        command.arg("--device").arg(device);
         command.current_dir(project_root.join("trainer"));
         command.stdin(Stdio::null());
         command.stdout(Stdio::from(log));
@@ -528,6 +550,21 @@ mod tests {
     fn never_started_controller_is_not_running() {
         let controller = TrainingController::new();
         assert!(!controller.is_running());
+    }
+
+    #[test]
+    fn device_arg_normalizes_the_trainer_flag() {
+        // Every supported device keeps its canonical spelling.
+        for device in TRAINING_DEVICES {
+            assert_eq!(device_arg(device), device);
+        }
+        // Case and surrounding whitespace do not matter.
+        assert_eq!(device_arg(" CUDA "), "cuda");
+        assert_eq!(device_arg("Cpu"), "cpu");
+        // Unknown or empty values fall back to the safe default.
+        assert_eq!(device_arg(""), "auto");
+        assert_eq!(device_arg("gpu"), "auto");
+        assert_eq!(device_arg("tpu"), "auto");
     }
 
     #[test]

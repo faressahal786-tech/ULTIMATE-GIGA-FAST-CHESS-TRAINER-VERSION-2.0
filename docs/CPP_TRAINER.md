@@ -22,6 +22,25 @@ not as the thing that trains.
   NNUE inference are `target\release\pawnstorm.exe`.
 - The **Python trainer** in `trainer/` stays as the parity oracle.
 
+## CPU or GPU?
+
+| Component | Compute |
+|-----------|---------|
+| Python trainer (`trainer/`) | **CUDA supported** - GPU training with PyTorch (cu128 on the RTX 3060) |
+| C++ trainer (`trainer-cpp/`) | **CPU only** - built without CUDA |
+| Rust engine | **CPU only** |
+
+The C++ trainer is built without CUDA, so it always runs on the CPU.
+`train` and `loop` accept `--device auto|cpu|cuda|gpu`: `auto` and `cpu` run
+on the CPU (`auto` also prints a note that there is no CUDA build), while
+`cuda` and `gpu` print an actionable error and exit 2 - a CUDA build would
+require the CUDA toolkit. Use the Python trainer for GPU training:
+
+```powershell
+cd trainer
+python -m pawnstorm_trainer.train --device cuda
+```
+
 ## Layout
 
 ```
@@ -115,8 +134,8 @@ psw        inspect a .psw weight file
 | Command | Usage | What it does |
 |---------|-------|--------------|
 | `init` | `init --run-dir DIR [--config FILE]` | bootstrap a run directory: gen-0 checkpoint, `.psw`, `state.json`, `control.json` (no self-play or training) |
-| `loop` | `loop --run-dir DIR --generations N [--config FILE] [--dashboard] [--port P]` | the full orchestrator loop below; Ctrl+C stops at the next stage boundary |
-| `train` | `train --data DIR --out-dir DIR --steps N [--batch N] [--lr X] [--device cpu] [--seed N] [--config FILE]` | train on the PSR1 shards under `--data`, write `metrics.jsonl` and `checkpoint.psm` |
+| `loop` | `loop --run-dir DIR --generations N [--config FILE] [--dashboard] [--port P] [--device auto\|cpu\|cuda\|gpu]` | the full orchestrator loop below; Ctrl+C stops at the next stage boundary |
+| `train` | `train --data DIR --out-dir DIR --steps N [--batch N] [--lr X] [--device auto\|cpu\|cuda\|gpu] [--seed N] [--config FILE]` | train on the PSR1 shards under `--data`, write `metrics.jsonl` and `checkpoint.psm` |
 | `selfplay` | `selfplay --out FILE --games N --depth D [--workers W] [--hash MB] [--max-ply N] [--weights F] [--openings F] [--engine F] [--seed N]` | drive the Rust engine's self-play generator |
 | `eval` | `eval --a FILE.psw --b FILE.psw --games N [--depth D] [--workers W] [--hash MB] [--openings F] [--engine F] [--seed N]` | arena match between two networks |
 | `gate` | `gate --elo E --err R --games G [--threshold T] [--min-games N]` | print the `GateDecision` as JSON (`accept`, `elo_lower`, `reason`) |

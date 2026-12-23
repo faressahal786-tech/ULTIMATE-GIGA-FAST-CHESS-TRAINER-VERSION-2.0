@@ -3,9 +3,10 @@
 Every number in this project is measured, never assumed. The harness is
 `benchmarks/run_bench.py`; it appends one JSON line per run to
 `benchmarks/history.jsonl` so results are comparable over time.
-`benchmarks/profile_hotspots.py` attributes time to subsystems, and
-`scripts/bench.ps1` builds the release binary, runs the harness and prints the
-comparison table.
+`benchmarks/profile_hotspots.py` attributes time to subsystems,
+`benchmarks/gpu_bench.py` measures trainer step throughput on CPU and CUDA
+(see [GPU training](#gpu-training-2026-12-23)), and `scripts/bench.ps1`
+builds the release binary, runs the harness and prints the comparison table.
 
 ## What is measured
 
@@ -16,7 +17,7 @@ comparison table.
 | NNUE search | `run_bench.py --weights net.psw` (UCI, 2 s) | nps |
 | Self-play | `pawnstorm selfplay` (`--selfplay-games`) | games/s, positions/s |
 | Subsystem budget | `profile_hotspots.py` | knps, nps, evals/s, games/s |
-| Training | trainer metrics.jsonl | samples/s, losses |
+| Training | trainer metrics.jsonl, `gpu_bench.py` | samples/s, losses |
 | Strength | match runner | Elo ± error |
 
 Each record also stores the timestamp, build profile, repeat count, short git
@@ -196,6 +197,70 @@ it with `--compare` on the same machine. Because the machine is shared with
 other agents, the spreads are wide by design - use node counts as the hard
 signal and nps only as a relative hint.
 
+## GPU training (2026-12-23)
+
+Trainer step throughput on CPU vs CUDA, measured with
+`benchmarks/gpu_bench.py` and recorded in `benchmarks/gpu_history.jsonl`
+(one JSON line per device/batch/AMP configuration, with every repeat):
+
+```powershell
+python benchmarks/gpu_bench.py                     # cpu + cuda, batch 64/256/1024, AMP off/on
+python benchmarks/gpu_bench.py --devices cuda --batch-sizes 256 --no-history
+```
+
+The harness builds the real training stack - `TrainConfig`, `PawnstormNet`,
+the fused AdamW optimizer and the same loss/backward/clip/step sequence as
+`pawnstorm_trainer.train.train` - and feeds it batches from the real PSR1
+shards in `data/` (5,960 records, 21 files; the trainer's synthetic generator
+is used when no shard directory exists). For every configuration it runs 5
+warmup steps, then times 30 steps, three times, and reports the **median**;
+the full spread stays in the history file. `samples/s` is positions per
+second (batch size / step time); the per-step host-to-device copy is
+included, data loading is not (batches are prepared before timing).
+
+Hardware: Intel i5-14400F, 16 GB RAM, NVIDIA RTX 3060 12 GB, Windows,
+torch 2.11.0+cu128 (CUDA 12.8). CPU rows use the trainer default of 4
+intra-op threads. The machine is shared, so this table is the second run of
+the day - the first was much noisier and is only used for the caveat below:
+
+| device | batch | AMP | samples/s (median) | spread | ms/step | VRAM (MiB) | speedup |
+|---|---|---:|---:|---|---:|---:|---:|
+| CPU | 64 | off | 2,020 | 1,626 - 2,048 | 31.7 | - | - |
+| CPU | 256 | off | 5,006 | 4,991 - 5,214 | 51.1 | - | - |
+| CPU | 1024 | off | 10,674 | 9,842 - 10,803 | 95.9 | - | - |
+| CUDA | 64 | off | 8,442 | 8,266 - 9,801 | 7.6 | 202 | 4.2x |
+| CUDA | 256 | off | 33,513 | 29,766 - 34,610 | 7.6 | 225 | 6.7x |
+| CUDA | 1024 | off | 119,605 | 117,112 - 152,356 | 8.6 | 301 | 11.2x |
+| CUDA | 64 | on | 8,354 | 7,233 - 8,360 | 7.7 | 201 | 4.1x |
+| CUDA | 256 | on | 31,690 | 30,588 - 34,117 | 8.1 | 223 | 6.3x |
+| CUDA | 1024 | on | 127,468 | 120,358 - 127,582 | 8.0 | 293 | 11.9x |
+
+Speedup is the CUDA median divided by the CPU median at the same batch size.
+VRAM is `torch.cuda.max_memory_allocated` (peak) over the measured steps:
+model weights, gradients, AdamW state and activations.
+
+Reading it:
+
+- CUDA is ~4x faster at batch 64 and ~11-12x at batch 1024. The AdamW update
+  over the 11.5M-parameter feature transformer is a fixed per-step cost
+  (~8 ms on the GPU regardless of batch), so small batches barely amortize
+  it while large ones pay off.
+- AMP (`--amp`: autocast + `GradScaler`) is within the spread of fp32 at
+  these batch sizes and saves only a few MiB of VRAM: this model is
+  dominated by the embedding update and the optimizer, not by dense
+  matmuls. The CPU path ignores `--amp` and runs fp32.
+- Peak VRAM stays around 200-300 MiB at batch 1024, far below the card's
+  12 GB.
+
+Caveats, in addition to the contention rules below: the machine is shared
+(the first run of the day was much noisier - one CUDA row's repeats ranged
+from 31.9k to 108.1k samples/s, median 86.1k, against 127.5k here - so only
+the steadier second run is tabulated above); runs are short (30 measured
+steps); and the first iterations (CUDA context, AdamW state allocation,
+kernel autotuning, clock ramp-up) are excluded by the warmup. Treat the
+speedup ratios as order-of-magnitude hints; the raw repeats are in
+`gpu_history.jsonl`.
+
 ## Rules for repeatable measurements
 
 - Same machine, same build profile (`--release`), same engine binary per
@@ -208,10 +273,15 @@ signal and nps only as a relative hint.
   the error bar is above the gating threshold.
 - Use `--quick --no-history` for smoke checks; quick runs are one repeat and
   must not be mistaken for measurements or pollute the comparison chain.
-- Never edit history.jsonl by hand.
+- GPU runs: compare only on the same GPU with the same AMP setting and batch
+  size, synchronize before timing (the harness does), and let the warmup
+  absorb clock ramp-up and one-time allocations. The GPU is shared too - a
+  wide repeat spread means re-run later, not a better number.
+- Never edit history.jsonl (or gpu_history.jsonl) by hand.
 
 ## Hardware target
 
 Windows PC: Intel i5-14400F (10 cores / 16 threads), 16 GB RAM,
-NVIDIA RTX 3060 12 GB. Training defaults to CPU in this workspace; the GPU
-code path exists but is only enabled explicitly (`use_gpu=true`).
+NVIDIA RTX 3060 12 GB. The trainer's CLI and config default to the CPU;
+`--device auto` opts into CUDA when available (the GUI defaults to Auto).
+Measured CUDA speedups are in [GPU training](#gpu-training-2026-12-23).

@@ -218,6 +218,43 @@ inline bool read_double(const ParsedArgs& args, const char* name, double& target
 
 }  // namespace detail
 
+// -- device selection ----------------------------------------------------------
+// The C++ trainer is built without CUDA, so the CPU is the only device: 'cpu'
+// and 'auto' both run on the CPU ('auto' means "pick the best available
+// device", and there is no GPU backend), while 'cuda'/'gpu' are rejected with
+// a pointer to the Python trainer, which does support CUDA.
+
+enum class Device { cpu, cuda };
+
+struct DeviceChoice {
+    Device device = Device::cpu;
+    bool auto_selected = false;  // --device auto
+};
+
+inline bool parse_device(const std::string& text, DeviceChoice& out,
+                         std::string& error)
+{
+    out = DeviceChoice{};
+    if (text == "cpu") {
+        return true;
+    }
+    if (text == "auto") {
+        out.auto_selected = true;
+        return true;
+    }
+    if (text == "cuda" || text == "gpu") {
+        out.device = Device::cuda;
+        error =
+            "--device " + text +
+            ": the C++ trainer is CPU-only (built without CUDA). Use the Python "
+            "trainer for GPU training: python -m pawnstorm_trainer.train "
+            "--device cuda (a CUDA build would require the CUDA toolkit)";
+        return false;
+    }
+    error = "invalid --device '" + text + "' (expected auto, cpu, cuda or gpu)";
+    return false;
+}
+
 // -- init ----------------------------------------------------------------------
 
 struct InitArgs {
@@ -254,6 +291,7 @@ struct LoopArgs {
     std::string config;
     bool dashboard = false;
     std::optional<int> port;  // unset: keep the config / default port
+    DeviceChoice device;      // --device; cuda/gpu are rejected
     bool help = false;
 };
 
@@ -267,7 +305,8 @@ inline bool parse_loop(const std::vector<std::string>& args, LoopArgs& out,
                      {"--generations", true},
                      {"--config", true},
                      {"--dashboard", false},
-                     {"--port", true}},
+                     {"--port", true},
+                     {"--device", true}},
                     parsed, error)) {
         return false;
     }
@@ -276,7 +315,8 @@ inline bool parse_loop(const std::vector<std::string>& args, LoopArgs& out,
         return true;
     }
     const std::string usage =
-        "loop --run-dir DIR --generations N [--config FILE] [--dashboard] [--port P]";
+        "loop --run-dir DIR --generations N [--config FILE] [--dashboard] "
+        "[--port P] [--device auto|cpu|cuda|gpu]";
     if (!require(parsed, "--run-dir", usage, error) ||
         !require(parsed, "--generations", usage, error)) {
         return false;
@@ -302,6 +342,9 @@ inline bool parse_loop(const std::vector<std::string>& args, LoopArgs& out,
         }
         out.port = port;
     }
+    if (!parse_device(get(parsed, "--device", "cpu"), out.device, error)) {
+        return false;
+    }
     return true;
 }
 
@@ -313,7 +356,7 @@ struct TrainArgs {
     int steps = 0;
     std::optional<int> batch;
     std::optional<double> lr;
-    std::string device = "cpu";
+    DeviceChoice device;  // --device; cuda/gpu are rejected
     std::optional<unsigned long long> seed;
     std::string config;
     bool help = false;
@@ -341,7 +384,8 @@ inline bool parse_train(const std::vector<std::string>& args, TrainArgs& out,
         return true;
     }
     const std::string usage =
-        "train --data DIR --out-dir DIR --steps N [--batch N] [--lr X] [--device cpu]";
+        "train --data DIR --out-dir DIR --steps N [--batch N] [--lr X] "
+        "[--device auto|cpu|cuda|gpu]";
     if (!require(parsed, "--data", usage, error) ||
         !require(parsed, "--out-dir", usage, error) ||
         !require(parsed, "--steps", usage, error)) {
@@ -350,7 +394,9 @@ inline bool parse_train(const std::vector<std::string>& args, TrainArgs& out,
     out.data = get(parsed, "--data");
     out.out_dir = get(parsed, "--out-dir");
     out.config = get(parsed, "--config");
-    out.device = get(parsed, "--device", "cpu");
+    if (!parse_device(get(parsed, "--device", "cpu"), out.device, error)) {
+        return false;
+    }
     if (!detail::read_int(parsed, "--steps", out.steps, error)) {
         return false;
     }

@@ -24,7 +24,7 @@ use crate::gui::{
     training::{TrainingController, TrainingStatus},
 };
 
-use crate::gui::settings::{Difficulty, Settings, TimeControl};
+use crate::gui::settings::{Difficulty, Settings, TimeControl, TrainingDevice};
 
 // ---------------------------------------------------------------------------
 // Palette
@@ -370,6 +370,8 @@ pub struct ChessApp {
     training_status: TrainingStatus,
     training_run_dir: String,
     training_generations: u32,
+    /// Compute device chosen for the embedded trainer.
+    training_device: TrainingDevice,
     training_error: Option<String>,
 }
 
@@ -484,6 +486,7 @@ impl ChessApp {
             training_status: TrainingStatus::default(),
             training_run_dir: "runs/pawnstorm".to_owned(),
             training_generations: 10,
+            training_device: settings.train_device,
             training_error: None,
             settings,
         };
@@ -557,6 +560,7 @@ impl ChessApp {
         self.settings.flipped = self.game.flipped();
         self.settings.time_control = self.time_control;
         self.settings.book = self.book_on;
+        self.settings.train_device = self.training_device;
         // A settings file that cannot be written must not break the game.
         let _ = self.settings.save();
     }
@@ -1681,9 +1685,12 @@ impl ChessApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new("Training runs on your CPU - the GPU is never used.")
-                        .small()
-                        .color(GOOD),
+                    RichText::new(
+                        "Auto uses CUDA when the Python trainer + torch find a GPU; \
+                         the C++ trainer is CPU-only.",
+                    )
+                    .small()
+                    .color(MUTED),
                 );
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Run dir").small().color(MUTED));
@@ -1700,6 +1707,30 @@ impl ChessApp {
                         .on_hover_text("How many self-play generations to train");
                     if !TRAINING_READY {
                         ui.label(RichText::new("(not available yet)").small().color(MUTED));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Training device").small().color(MUTED));
+                    let mut choice = self.training_device;
+                    ui.add_enabled_ui(!self.training.is_running(), |ui| {
+                        egui::ComboBox::from_id_salt("training_device_choice")
+                            .selected_text(choice.label())
+                            .width(230.0)
+                            .show_ui(ui, |ui| {
+                                for device in TrainingDevice::PRESETS {
+                                    ui.selectable_value(&mut choice, device, device.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "Where the trainer computes: Auto uses CUDA when the Python \
+                                 trainer and torch find a GPU, CPU forces the processor and \
+                                 GPU (CUDA) requires a working CUDA setup",
+                            );
+                    });
+                    if choice != self.training_device {
+                        self.training_device = choice;
+                        self.persist();
                     }
                 });
                 if TRAINING_READY {
@@ -1725,6 +1756,7 @@ impl ChessApp {
                                     self.training_generations,
                                     None,
                                     None,
+                                    self.training_device.as_str(),
                                 ) {
                                     Ok(()) => self.training_error = None,
                                     Err(err) => self.training_error = Some(err),
@@ -3111,7 +3143,7 @@ fn help_content(ui: &mut egui::Ui) {
     bullet(ui, "Clock: pick Unlimited, 3+2, 5+0 or 10+0 - the clocks count down and flag.");
     bullet(ui, "Opening book: the engine follows openings.txt when the game matches a line.");
     bullet(ui, "Games tab: import a PGN or load an auto-saved game from the games folder.");
-    bullet(ui, "Train tab: start and watch NNUE training - it runs on your CPU.");
+    bullet(ui, "Train tab: start and watch NNUE training on the CPU or GPU.");
 
     ui.add_space(4.0);
     ui.label(
@@ -3178,6 +3210,7 @@ impl ChessApp {
             training_status: TrainingStatus::default(),
             training_run_dir: "runs/pawnstorm".to_owned(),
             training_generations: 10,
+            training_device: TrainingDevice::Auto,
             training_error: None,
         }
     }

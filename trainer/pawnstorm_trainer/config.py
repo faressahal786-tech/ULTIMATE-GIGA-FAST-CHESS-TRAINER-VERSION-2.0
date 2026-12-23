@@ -4,9 +4,10 @@ Defaults are tuned for a mid-range desktop (e.g. Intel i5-14400F,
 16 GB RAM, RTX 3060) but are deliberately CPU-safe, so the same config
 runs on any machine:
 
-* ``device="cpu"`` and ``use_gpu=False`` -- GPU training is supported by
-  the trainer code, but disabled by default.  Set ``use_gpu=True`` (and
-  optionally ``device="cuda"``) to opt in on a CUDA-capable machine.
+* ``device="cpu"`` -- CPU-safe by default.  ``device`` is a first-class
+  choice: ``auto`` picks CUDA when ``torch.cuda.is_available()``, ``cuda``
+  (alias ``gpu``) requests the GPU, ``cpu`` forces the CPU.  The legacy
+  ``use_gpu`` flag is still honoured for old JSON.
 * Self-play is the hot path and scales with physical cores.
 * Each self-play worker owns its own transposition table; the total is
   kept well below 25% of physical RAM.
@@ -21,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import warnings
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, Sequence
@@ -37,6 +39,67 @@ DEFAULT_HASH_MB = 32
 MAX_SELFPLAY_WORKERS = 32
 
 
+# ---------------------------------------------------------------------------
+# Device resolution
+# ---------------------------------------------------------------------------
+
+def normalize_device(device: str | None) -> str:
+    """Return the canonical device choice: ``auto``, ``cpu`` or ``cuda``.
+
+    ``gpu`` is an alias for ``cuda`` and an indexed ``cuda:N`` is kept as-is.
+    ``None`` means ``auto``.  Unknown values raise :class:`ValueError`.
+    """
+    value = "auto" if device is None else str(device).strip().lower()
+    if value == "gpu":
+        value = "cuda"
+    if value in ("auto", "cpu", "cuda"):
+        return value
+    if value.startswith("cuda:") and value.split(":", 1)[1].isdigit():
+        return value
+    raise ValueError(
+        f"unknown device {device!r}: choose auto, cpu or cuda (gpu is an alias for cuda)"
+    )
+
+
+def cuda_available() -> bool:
+    """True when torch sees CUDA; never runs any work on the GPU.
+
+    Importing torch is deferred so a CPU-only config stays cheap, and the
+    call is looked up at runtime so tests can monkeypatch
+    ``torch.cuda.is_available``.
+    """
+    try:
+        import torch
+    except Exception:  # torch missing or broken: no CUDA either way
+        return False
+    try:
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+def resolve_device(device: str | None = "auto", *, warn: bool = True) -> str:
+    """Resolve a device choice against CUDA availability: ``cuda`` or ``cpu``.
+
+    ``auto`` silently takes CUDA when it is available and the CPU otherwise;
+    an explicit ``cuda``/``gpu``/``cuda:N`` request that cannot be honoured
+    falls back to the CPU with a one-line warning (unless ``warn=False``).
+    """
+    requested = normalize_device(device)
+    if requested == "cpu":
+        return "cpu"
+    if cuda_available():
+        return "cuda" if requested == "auto" else requested
+    if warn and requested != "auto":
+        warnings.warn(
+            "CUDA requested but not available on this machine "
+            "(torch.cuda.is_available() is False); falling back to CPU",
+            UserWarning,
+            stacklevel=2,
+        )
+    return "cpu"
+
+
 @dataclass
 class TrainerConfig:
     """All knobs for one Pawnstorm training run.
@@ -47,10 +110,13 @@ class TrainerConfig:
     """
 
     # -- Device ----------------------------------------------------------
-    # GPU training is supported by the trainer code but disabled by
-    # default: CPU-safe defaults make Pawnstorm runnable everywhere.
+    # CPU-safe default: "auto" opts into the GPU when one is usable.
+    # ``use_gpu`` is the legacy flag (old JSON sets it explicitly); when it
+    # is left as None the ``device`` choice is authoritative.
     device: str = "cpu"
-    use_gpu: bool = False
+    use_gpu: bool | None = None
+    #: Mixed precision during training (CUDA only; ignored on the CPU).
+    amp: bool = False
 
     # -- Self-play -------------------------------------------------------
     selfplay_workers: int = 10        # parallel games (clamped to physical cores)
@@ -96,13 +162,25 @@ class TrainerConfig:
         self.eval_depth = max(1, int(self.eval_depth))
         if not 0 < int(self.dashboard_port) < 65536:
             raise ValueError(f"invalid dashboard port: {self.dashboard_port!r}")
-        # Keep device selection consistent: GPU use must be requested
-        # explicitly, and without it we always run on the CPU.
-        if self.use_gpu:
+        # Device selection: ``device`` is authoritative unless the legacy
+        # ``use_gpu`` flag is set explicitly (as old JSON does) - then True
+        # upgrades the CPU to CUDA and False pins the run to the CPU, which
+        # is exactly the pre-``auto`` behavior.
+        self.device = normalize_device(self.device)
+        if self.use_gpu is None:
+            self.use_gpu = self.device != "cpu"
+        elif self.use_gpu:
             if self.device == "cpu":
                 self.device = "cuda"
         else:
             self.device = "cpu"
+        self.amp = bool(self.amp)
+
+    def set_device(self, device: str | None) -> str:
+        """Change the device choice, keeping the legacy ``use_gpu`` flag in sync."""
+        self.device = normalize_device(device)
+        self.use_gpu = self.device != "cpu"
+        return self.device
 
     # -- Derived values ---------------------------------------------------
     @property
@@ -112,8 +190,12 @@ class TrainerConfig:
 
     @property
     def resolved_device(self) -> str:
-        """Device the trainer will actually use."""
-        return self.device if self.use_gpu else "cpu"
+        """Device the trainer will actually use: ``cuda`` or ``cpu``.
+
+        ``auto`` picks CUDA when torch reports it available; an explicit
+        CUDA request that cannot be honoured warns once and falls back.
+        """
+        return resolve_device(self.device)
 
     # -- Serialization ----------------------------------------------------
     def as_dict(self) -> dict[str, Any]:
@@ -165,7 +247,7 @@ def recommended_for(hardware: HardwareInfo | None = None) -> TrainerConfig:
       * smaller batches on low-memory machines.
 
     The device stays CPU: GPU training is supported but must be opted
-    into explicitly.
+    into explicitly (``device="auto"`` or ``"cuda"``).
     """
     hardware = hardware or detect()
     config = TrainerConfig()
@@ -184,8 +266,7 @@ def recommended_for(hardware: HardwareInfo | None = None) -> TrainerConfig:
             config.batch_size = 64
 
     config.selfplay_workers = workers
-    config.use_gpu = False
-    config.device = "cpu"
+    config.set_device("cpu")
     return config
 
 

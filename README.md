@@ -122,8 +122,47 @@ powershell -ExecutionPolicy Bypass -File trainer-cpp\build.ps1 -Release
 trainer-cpp\build\ps-trainer.exe --help
 ```
 
-The GPU training path exists (`use_gpu=true` in the config, CUDA + optional AMP), but
-the defaults and everything verified in this workspace run on CPU.
+See [CPU or GPU training](#cpu-or-gpu-training) below for device selection
+and the measured CPU-vs-CUDA speedups.
+
+## CPU or GPU training
+
+The Python trainer runs on the CPU or on an NVIDIA GPU through CUDA:
+
+```powershell
+# from trainer/ (the pawnstorm_trainer package lives there)
+# one training run - auto uses CUDA when available, cpu/cuda force a device
+python -m pawnstorm_trainer.train --device auto --steps 200 --out-dir runs\train
+python -m pawnstorm_trainer.train --device cuda --amp --batch-size 1024
+
+# full loop (self-play -> train -> export -> gate), optionally with AMP
+python -m pawnstorm_trainer.orchestrator --run-dir ..\runs\default --generations 3 --device cuda --amp
+
+# dashboard for a run
+python -m pawnstorm_trainer.dashboard_server --run-dir ..\runs\default --port 8000
+```
+
+`--device` accepts `auto` (CUDA when `torch.cuda.is_available()`, else the
+CPU), `cpu`, `cuda` (alias `gpu`); an explicit CUDA request that cannot be
+honoured warns and falls back to the CPU. `--amp` enables mixed precision
+(autocast + GradScaler) on CUDA only and is ignored on the CPU. The
+orchestrator takes the same `--device`/`--amp` flags (the device choice
+affects training only - self-play and evaluation keep running the Rust
+engine on the CPU), and the GUI Train tab has an Auto / CPU / GPU (CUDA)
+selector.
+
+Where GPU training is supported:
+
+| component | device | notes |
+|---|---|---|
+| Python trainer (`trainer/`, PyTorch) | CPU or CUDA | `--device`, `--amp`; CUDA 12.8 via torch 2.11 |
+| C++ trainer (`trainer-cpp/`) | CPU only | no CUDA code path - the CUDA toolkit is not installed |
+| Rust engine (`engine/`) | CPU only | search, self-play and NNUE inference |
+
+Measured on this machine (RTX 3060): CUDA trains 4.2x faster than the CPU at
+batch 64, 6.7x at batch 256 and 11.2x at batch 1024 (median samples/s, AMP
+off; AMP is within the spread at these sizes). The full table and caveats
+are in `docs/BENCHMARKS.md`.
 
 ## C++ trainer
 

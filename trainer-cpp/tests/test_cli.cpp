@@ -74,6 +74,37 @@ void test_number_conversion()
     CHECK(!ps::cli::to_double("").has_value());
 }
 
+void test_parse_device()
+{
+    ps::cli::DeviceChoice choice;
+    std::string error;
+
+    CHECK(ps::cli::parse_device("cpu", choice, error));
+    CHECK(choice.device == ps::cli::Device::cpu);
+    CHECK(!choice.auto_selected);
+
+    CHECK(ps::cli::parse_device("auto", choice, error));
+    CHECK(choice.device == ps::cli::Device::cpu);
+    CHECK(choice.auto_selected);
+
+    // cuda/gpu are valid device names but this build has no CUDA: the error
+    // points at the Python trainer and the CUDA toolkit.
+    CHECK(!ps::cli::parse_device("cuda", choice, error));
+    CHECK(choice.device == ps::cli::Device::cuda);
+    CHECK(error.find("CPU-only") != std::string::npos);
+    CHECK(error.find("python -m pawnstorm_trainer.train --device cuda") !=
+          std::string::npos);
+    CHECK(error.find("CUDA toolkit") != std::string::npos);
+
+    error.clear();
+    CHECK(!ps::cli::parse_device("gpu", choice, error));
+    CHECK(!error.empty());
+
+    error.clear();
+    CHECK(!ps::cli::parse_device("tpu", choice, error));
+    CHECK(!error.empty());
+}
+
 void test_parse_init()
 {
     ps::cli::InitArgs options;
@@ -111,6 +142,22 @@ void test_parse_loop()
     CHECK_EQ(options.generations, 0);
     CHECK(!options.dashboard);
     CHECK(!options.port.has_value());
+    CHECK(!options.device.auto_selected);
+
+    CHECK(ps::cli::parse_loop({"--run-dir", "r", "--generations", "1",
+                               "--device", "auto"},
+                              options, error));
+    CHECK(options.device.auto_selected);
+    CHECK(ps::cli::parse_loop({"--run-dir", "r", "--generations", "1",
+                               "--device", "cpu"},
+                              options, error));
+    CHECK(!options.device.auto_selected);
+    CHECK(!ps::cli::parse_loop({"--run-dir", "r", "--generations", "1",
+                                "--device", "cuda"},
+                               options, error));
+    CHECK(!ps::cli::parse_loop({"--run-dir", "r", "--generations", "1",
+                                "--device", "gpu"},
+                               options, error));
 
     CHECK(!ps::cli::parse_loop({"--run-dir", "r"}, options, error));
     CHECK(!ps::cli::parse_loop({"--run-dir", "r", "--generations", "-1"}, options,
@@ -132,7 +179,8 @@ void test_parse_train()
     CHECK_EQ(options.data, std::string("data"));
     CHECK_EQ(options.out_dir, std::string("runs/t"));
     CHECK_EQ(options.steps, 20);
-    CHECK_EQ(options.device, std::string("cpu"));
+    CHECK(options.device.device == ps::cli::Device::cpu);
+    CHECK(!options.device.auto_selected);
     CHECK(!options.batch.has_value());
     CHECK(!options.lr.has_value());
     CHECK(!options.seed.has_value());
@@ -144,6 +192,21 @@ void test_parse_train()
     CHECK_EQ(*options.batch, 32);
     CHECK_NEAR(*options.lr, 0.01, 1e-12);
     CHECK_EQ(*options.seed, 7u);
+
+    CHECK(ps::cli::parse_train({"--data", "d", "--out-dir", "o", "--steps", "5",
+                                "--device", "auto"},
+                               options, error));
+    CHECK(options.device.auto_selected);
+
+    CHECK(!ps::cli::parse_train({"--data", "d", "--out-dir", "o", "--steps", "5",
+                                 "--device", "cuda"},
+                                options, error));
+    CHECK(error.find("CPU-only") != std::string::npos);
+    error.clear();
+    CHECK(!ps::cli::parse_train({"--data", "d", "--out-dir", "o", "--steps", "5",
+                                 "--device", "gpu"},
+                                options, error));
+    CHECK(error.find("pawnstorm_trainer.train") != std::string::npos);
 
     CHECK(!ps::cli::parse_train({"--out-dir", "o", "--steps", "5"}, options, error));
     CHECK(!ps::cli::parse_train(
@@ -302,6 +365,7 @@ RUN_TEST(test_parse_args_forms)
 RUN_TEST(test_parse_args_help)
 RUN_TEST(test_parse_args_errors)
 RUN_TEST(test_number_conversion)
+RUN_TEST(test_parse_device)
 RUN_TEST(test_parse_init)
 RUN_TEST(test_parse_loop)
 RUN_TEST(test_parse_train)

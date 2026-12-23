@@ -333,6 +333,9 @@ void clip_grad_norm_chunked_matches_reference()
     const std::vector<int> sizes{20000, 3, 0, 12345};
     std::vector<ps::Tensor> tensors;
     std::vector<ps::Tensor*> grads;
+    // Reserve so `tensors` never reallocates: grads holds pointers into it.
+    tensors.reserve(sizes.size());
+    grads.reserve(sizes.size() + 1);
     for (const int n : sizes) {
         tensors.emplace_back(std::vector<int>{n});
         for (float& value : tensors.back().data) {

@@ -12,6 +12,24 @@ Reference documents: `docs/CPP_TRAINER.md` (modules, loop, parity),
 `docs/NNUE_SPEC.md` (network and `.psw` format), `docs/DATA_FORMAT.md` (PSR1
 records and dashboard files).
 
+## CPU or GPU?
+
+| Component | Compute |
+|-----------|---------|
+| Python trainer (`trainer/`) | **CUDA supported** - GPU training with PyTorch (cu128 on the RTX 3060) |
+| C++ trainer (`trainer-cpp/`) | **CPU only** - built without CUDA |
+| Rust engine | **CPU only** |
+
+`ps-trainer train` and `ps-trainer loop` accept `--device auto|cpu|cuda|gpu`.
+`auto` and `cpu` run on the CPU (`auto` prints a note: there is no CUDA
+build); `cuda` and `gpu` exit 2 with an actionable error, because a CUDA
+build of the C++ trainer would require the CUDA toolkit. For GPU training
+use the Python trainer from `trainer/`:
+
+```powershell
+python -m pawnstorm_trainer.train --device cuda
+```
+
 ## Quick start
 
 Requires MSYS2 UCRT64 GCC at `C:\msys64\ucrt64\bin\g++.exe`.

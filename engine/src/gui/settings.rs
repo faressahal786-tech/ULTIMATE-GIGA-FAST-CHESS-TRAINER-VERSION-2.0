@@ -155,6 +155,52 @@ impl TimeControl {
     }
 }
 
+/// Compute device handed to the trainer's `--device` flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrainingDevice {
+    /// Let the trainer use CUDA when it is available.
+    #[default]
+    Auto,
+    /// Force the CPU.
+    Cpu,
+    /// Force CUDA (fails to start when no GPU is usable).
+    Cuda,
+}
+
+impl TrainingDevice {
+    /// Every choice, in display order.
+    pub const PRESETS: [TrainingDevice; 3] =
+        [TrainingDevice::Auto, TrainingDevice::Cpu, TrainingDevice::Cuda];
+
+    /// Human-readable name shown in the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            TrainingDevice::Auto => "Auto (uses CUDA when available)",
+            TrainingDevice::Cpu => "CPU",
+            TrainingDevice::Cuda => "GPU (CUDA)",
+        }
+    }
+
+    /// Stable lowercase name: settings-file value and `--device` argument.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TrainingDevice::Auto => "auto",
+            TrainingDevice::Cpu => "cpu",
+            TrainingDevice::Cuda => "cuda",
+        }
+    }
+
+    /// Parses the settings-file name (case-insensitive; `gpu` means CUDA).
+    pub fn parse(text: &str) -> Option<TrainingDevice> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(TrainingDevice::Auto),
+            "cpu" => Some(TrainingDevice::Cpu),
+            "cuda" | "gpu" => Some(TrainingDevice::Cuda),
+            _ => None,
+        }
+    }
+}
+
 /// Everything the GUI remembers between runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -173,6 +219,8 @@ pub struct Settings {
     pub time_control: TimeControl,
     /// The opening book is switched on.
     pub book: bool,
+    /// Compute device used by the embedded trainer.
+    pub train_device: TrainingDevice,
 }
 
 impl Default for Settings {
@@ -186,6 +234,7 @@ impl Default for Settings {
             flipped: false,
             time_control: TimeControl::Unlimited,
             book: false,
+            train_device: TrainingDevice::Auto,
         }
     }
 }
@@ -248,6 +297,7 @@ impl Settings {
         let _ = writeln!(out, "flipped={}", self.flipped);
         let _ = writeln!(out, "time_control={}", self.time_control.as_str());
         let _ = writeln!(out, "opening_book={}", self.book);
+        let _ = writeln!(out, "train_device={}", self.train_device.as_str());
         out
     }
 
@@ -305,6 +355,11 @@ impl Settings {
                         self.book = book;
                     }
                 }
+                "train_device" => {
+                    if let Some(device) = TrainingDevice::parse(value) {
+                        self.train_device = device;
+                    }
+                }
                 _ => {}
             }
         }
@@ -334,6 +389,7 @@ mod tests {
         assert!(!settings.flipped);
         assert_eq!(settings.time_control, TimeControl::Unlimited);
         assert!(!settings.book);
+        assert_eq!(settings.train_device, TrainingDevice::Auto);
     }
 
     #[test]
@@ -348,6 +404,7 @@ mod tests {
             flipped: true,
             time_control: TimeControl::ThreePlusTwo,
             book: true,
+            train_device: TrainingDevice::Cuda,
         };
         original.save_to(&path).expect("save");
         let loaded = Settings::load_from(&path);
@@ -459,6 +516,43 @@ mod tests {
         let text = loaded.to_text();
         assert!(text.contains("time_control=10+0"), "{text}");
         assert!(text.contains("opening_book=true"), "{text}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn training_device_names_roundtrip() {
+        for device in TrainingDevice::PRESETS {
+            assert_eq!(TrainingDevice::parse(device.as_str()), Some(device));
+            assert!(!device.label().is_empty());
+        }
+        assert_eq!(
+            TrainingDevice::parse("  CUDA "),
+            Some(TrainingDevice::Cuda)
+        );
+        // "gpu" in a hand-edited file means CUDA.
+        assert_eq!(TrainingDevice::parse("gpu"), Some(TrainingDevice::Cuda));
+        assert_eq!(TrainingDevice::parse("tpu"), None);
+        assert_eq!(TrainingDevice::default(), TrainingDevice::Auto);
+    }
+
+    #[test]
+    fn train_device_roundtrips_through_the_settings_file() {
+        let path = temp_path("train-device");
+        let original = Settings {
+            train_device: TrainingDevice::Cpu,
+            ..Settings::default()
+        };
+        original.save_to(&path).expect("save");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("train_device=cpu"), "{text}");
+        assert_eq!(Settings::load_from(&path), original);
+
+        // A bad value keeps the default instead of failing the load.
+        std::fs::write(&path, "train_device=tpu\n").unwrap();
+        assert_eq!(
+            Settings::load_from(&path).train_device,
+            TrainingDevice::Auto
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

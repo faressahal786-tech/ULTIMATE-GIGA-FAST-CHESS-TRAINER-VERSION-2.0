@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import torch
 from torch import nn
@@ -20,6 +21,7 @@ from pawnstorm_trainer.spec import FEATURES, FT_OUT, POLICY_HIDDEN, POLICY_OUT, 
 from pawnstorm_trainer.train import (
     TrainConfig,
     _buffer_batches,
+    amp_enabled,
     clip_gradients,
     configure_cpu_threads,
     load_checkpoint,
@@ -359,6 +361,48 @@ class TestTrainLoop(unittest.TestCase):
         batches = _buffer_batches(buffer, TrainConfig(batch_size=2))
         self.assertEqual(tuple(next(batches)["features"].shape), (2, 64))
         self.assertEqual(buffer.calls, [2])
+
+
+class TestDeviceAndAmp(unittest.TestCase):
+    def test_amp_enabled_only_on_cuda(self):
+        self.assertFalse(amp_enabled(TrainConfig(amp=True), torch.device("cpu")))
+        self.assertFalse(amp_enabled(TrainConfig(amp=False), torch.device("cuda")))
+        self.assertTrue(amp_enabled(TrainConfig(amp=True), torch.device("cuda")))
+        self.assertTrue(amp_enabled(TrainConfig(amp=True), "cuda:0"))
+
+    def test_amp_on_cpu_warns_and_trains_in_fp32(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = TrainConfig(
+                steps=1, batch_size=2, save_every=0, log_every=0, out_dir=tmp, amp=True
+            )
+            with self.assertWarns(UserWarning):
+                last = train(StubNet(), [stub_batch()], cfg)
+            self.assertEqual(last["step"], 1)
+            self.assertFalse(last["amp"])
+            self.assertEqual(last["device"], "cpu")
+
+    def test_auto_device_falls_back_to_cpu_without_cuda(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = TrainConfig(
+                steps=2, batch_size=2, save_every=0, log_every=0,
+                out_dir=tmp, device="auto",
+            )
+            with mock.patch("torch.cuda.is_available", return_value=False):
+                last = train(StubNet(), (stub_batch(seed=i) for i in range(3)), cfg)
+            self.assertEqual(last["step"], 2)
+            self.assertEqual(last["device"], "cpu")
+
+    def test_gpu_alias_resolves_without_cuda(self):
+        # "gpu" is an alias for cuda: same warning + CPU fallback on a CPU box.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = TrainConfig(
+                steps=1, batch_size=2, save_every=0, log_every=0,
+                out_dir=tmp, device="gpu",
+            )
+            with mock.patch("torch.cuda.is_available", return_value=False):
+                with self.assertWarns(UserWarning):
+                    last = train(StubNet(), [stub_batch()], cfg)
+            self.assertEqual(last["device"], "cpu")
 
 
 if __name__ == "__main__":

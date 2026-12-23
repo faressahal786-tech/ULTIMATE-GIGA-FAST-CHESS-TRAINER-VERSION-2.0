@@ -76,6 +76,18 @@ def gen_name(gen: int) -> str:
     return f"gen{int(gen):03d}"
 
 
+def _configure_device(cfg: TrainerConfig, device: str | None) -> str:
+    """Apply a CLI device choice (if given) and return the resolved device.
+
+    ``auto``/``cuda``/``gpu`` are accepted; ``None`` keeps the config's
+    choice.  The resolved value (``cuda`` or ``cpu``) is what state.json and
+    the training metrics record.
+    """
+    if device is not None:
+        cfg.set_device(device)
+    return cfg.resolved_device
+
+
 class _StopRun(Exception):
     """Internal: control.json asked the run to stop."""
 
@@ -320,7 +332,7 @@ class Orchestrator:
                     f"cannot resume: missing checkpoint for best generation {best_gen}"
                 )
             self.state["status"] = "running"
-            self.state["device"] = self.cfg.device
+            self.state["device"] = self.cfg.resolved_device
             self.state.setdefault("started_at", self.now())
             self.state.setdefault("best_elo", 0.0)
             self.state.setdefault("games_total", 0)
@@ -345,7 +357,7 @@ class Orchestrator:
             "best_gen": 0,
             "best_elo": 0.0,
             "started_at": self.now(),
-            "device": self.cfg.device,
+            "device": self.cfg.resolved_device,
             "selfplay_workers": self.cfg.selfplay_workers,
             "hash_mb": self.cfg.hash_mb,
             "games_total": 0,
@@ -400,8 +412,8 @@ class Orchestrator:
             batch_size=cfg.batch_size,
             lr=cfg.learning_rate,
             weight_decay=cfg.weight_decay,
-            device=cfg.device,
-            amp=False,
+            device=cfg.resolved_device,
+            amp=bool(cfg.amp),
             save_every=0,
             log_every=1,
             out_dir=str(self.paths.train / gen_name(gen)),
@@ -431,6 +443,10 @@ class Orchestrator:
             for _ in range(total_steps)
         )
         last = train(model, batches, train_cfg, on_metrics=on_metrics)
+        if train_cfg.device != "cpu":
+            # Export, quantization and the .psw sidecar run on the CPU:
+            # bring the weights back (a no-op when training was on the CPU).
+            model.to("cpu")
         if last.get("interrupted"):
             raise KeyboardInterrupt
         return model, last, train_cfg, buffer
@@ -650,7 +666,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--eval-games", type=int, default=None, help="evaluation games")
     parser.add_argument(
-        "--device", default=None, help="compute device (only 'cpu' is supported)"
+        "--device",
+        default=None,
+        choices=["auto", "cpu", "cuda", "gpu"],
+        help="training device: auto picks CUDA when available (default: from config)",
+    )
+    parser.add_argument(
+        "--amp",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="mixed precision training on CUDA (default: from config)",
     )
     parser.add_argument(
         "--dashboard",
@@ -669,15 +694,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.device not in (None, "cpu"):
-        parser.error(
-            f"--device {args.device!r} is not supported: this orchestrator runs on the CPU only"
-        )
-
     cfg = TrainerConfig.load(args.config) if args.config else TrainerConfig()
-    # Never initialize CUDA from the orchestrator, whatever the config says.
-    cfg.use_gpu = False
-    cfg.device = "cpu"
+    # The device choice only affects training; self-play and evaluation keep
+    # running the Rust engine on the CPU.  Defaults stay CPU-safe.
+    _configure_device(cfg, args.device)
+    if args.amp is not None:
+        cfg.amp = bool(args.amp)
     if args.games is not None:
         cfg.games_per_gen = max(1, int(args.games))
     if args.eval_games is not None:
