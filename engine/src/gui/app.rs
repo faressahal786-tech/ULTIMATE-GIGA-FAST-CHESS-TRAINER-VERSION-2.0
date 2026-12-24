@@ -2528,24 +2528,34 @@ impl eframe::App for ChessApp {
         self.handle_shortcuts(&ctx);
         self.tick(&ctx);
 
-        egui::Panel::right("side_panel")
-            .exact_size(300.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                Frame::new()
-                    .fill(BG_PANEL)
-                    .inner_margin(Margin::same(14)),
-            )
-            .show(ui, |ui| self.side_panel(ui));
+        let available = ui.available_rect_before_wrap();
+        let side_width = 300.0_f32.min(available.width() * 0.4);
+        let split_x = available.max.x - side_width;
+        let board_region = egui::Rect::from_min_max(available.min, egui::pos2(split_x, available.max.y));
+        let side_region = egui::Rect::from_min_max(egui::pos2(split_x, available.min.y), available.max);
 
-        egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(BG_WINDOW)
-                    .inner_margin(Margin::same(14)),
-            )
-            .show(ui, |ui| self.board_area(ui));
+        // Two explicit child regions: egui's Panel::show advances the parent
+        // cursor by its frame margin without shrinking available_rect_before_wrap(),
+        // so mixing Panel + CentralPanel lets the board overlap the right UI.
+        let side_builder = egui::UiBuilder::default()
+            .max_rect(side_region)
+            .layout(egui::Layout::top_down(egui::Align::LEFT));
+        let mut side_ui = ui.new_child(side_builder);
+        side_ui.set_clip_rect(side_region);
+        Frame::new()
+            .fill(BG_PANEL)
+            .inner_margin(Margin::same(14))
+            .show(&mut side_ui, |ui| self.side_panel(ui));
+
+        let board_builder = egui::UiBuilder::default()
+            .max_rect(board_region)
+            .layout(egui::Layout::top_down(egui::Align::Center));
+        let mut board_ui = ui.new_child(board_builder);
+        board_ui.set_clip_rect(board_region);
+        Frame::new()
+            .fill(BG_WINDOW)
+            .inner_margin(Margin::same(14))
+            .show(&mut board_ui, |ui| self.board_area(ui));
 
         self.modals(&ctx);
     }
@@ -3943,6 +3953,50 @@ mod panel_layout_tests {
             Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
         ]);
         pass(ctx, app, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+    }
+
+    #[test]
+    fn board_and_side_panel_do_not_overlap() {
+        let ctx = egui::Context::default();
+        let mut app = ChessApp::headless(&ctx);
+        let mut board_rect = Rect::NOTHING;
+        let mut panel_rect = Rect::NOTHING;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 760.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let available = ui.available_rect_before_wrap();
+            let side_width = 300.0_f32.min(available.width() * 0.4);
+            let split_x = available.max.x - side_width;
+            let board_region = Rect::from_min_max(available.min, egui::pos2(split_x, available.max.y));
+            let side_region = Rect::from_min_max(egui::pos2(split_x, available.min.y), available.max);
+            panel_rect = side_region;
+            let mut side_ui = ui.new_child(
+                egui::UiBuilder::default().max_rect(side_region)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            side_ui.set_clip_rect(side_region);
+            Frame::new().fill(BG_PANEL).inner_margin(Margin::same(14))
+                .show(&mut side_ui, |ui| app.side_panel(ui));
+            let mut board_ui = ui.new_child(
+                egui::UiBuilder::default().max_rect(board_region)
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
+            );
+            board_ui.set_clip_rect(board_region);
+            Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(14))
+                .show(&mut board_ui, |ui| app.board_area(ui));
+            if let Some(resp) = ui.ctx().read_response(egui::Id::unique("pawnstorm_chessboard")) {
+                board_rect = resp.rect;
+            }
+        });
+        output.textures_delta.clear();
+        assert!(board_rect.width() > 0.0, "board must be laid out");
+        assert!(panel_rect.width() > 0.0, "side panel must be laid out");
+        assert!(
+            board_rect.right() <= panel_rect.left() + 1.0,
+            "board {board_rect:?} overlaps side panel {panel_rect:?}"
+        );
     }
 
     #[test]
